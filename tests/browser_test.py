@@ -2,6 +2,8 @@
 
 # pylint: disable=protected-access
 
+import json
+import os
 import tempfile
 import unittest
 from unittest import mock
@@ -14,10 +16,18 @@ import browser
 class BrowserTest(unittest.IsolatedAsyncioTestCase):
     """Test cases for the Browser manager in browser.py."""
 
+    def setUp(self) -> None:
+        """Creates an isolated temporary directory for storage state tests."""
+        self.test_dir = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
+        )
+        self.state_path = os.path.join(self.test_dir, "browser_state.json")
+
     async def test_start_stop(self) -> None:
         """Verifies start() and close() manage playwright instances."""
         mock_playwright = mock.MagicMock()
         mock_browser = mock.MagicMock()
+        mock_browser.is_connected.return_value = True
 
         mock_playwright.chromium = mock.MagicMock()
         mock_playwright.chromium.launch = mock.AsyncMock(
@@ -29,7 +39,7 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         async_pw_mock = mock.MagicMock()
         async_pw_mock.start = mock.AsyncMock(return_value=mock_playwright)
 
-        mgr = browser.Browser()
+        mgr = browser.Browser(storage_state_path=self.state_path)
         with mock.patch(
             "browser.async_api.async_playwright", return_value=async_pw_mock
         ):
@@ -55,69 +65,124 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
             await mgr.close()
             self.assertEqual(mock_browser.close.call_count, 1)
 
-    async def test_new_context_default(self) -> None:
-        """Verifies new_context creates an isolated BrowserContext."""
+    async def test_start_cleans_up_playwright_on_launch_failure(self) -> None:
+        """Verifies start() stops Playwright if chromium.launch raises."""
+        mock_playwright = mock.MagicMock()
+        mock_playwright.chromium.launch = mock.AsyncMock(
+            side_effect=async_api.Error("launch failed")
+        )
+        mock_playwright.stop = mock.AsyncMock()
+
+        async_pw_mock = mock.MagicMock()
+        async_pw_mock.start = mock.AsyncMock(return_value=mock_playwright)
+
+        mgr = browser.Browser(storage_state_path=self.state_path)
+        with mock.patch(
+            "browser.async_api.async_playwright", return_value=async_pw_mock
+        ):
+            with self.assertRaises(async_api.Error):
+                await mgr.start()
+
+        mock_playwright.stop.assert_called_once()
+        self.assertIsNone(mgr._playwright)
+        self.assertIsNone(mgr._raw_browser)
+
+    async def test_close_stops_playwright_when_browser_close_fails(
+        self,
+    ) -> None:
+        """Verifies close() stops Playwright even if browser.close() raises."""
+        mock_browser = mock.MagicMock()
+        mock_browser.close = mock.AsyncMock(
+            side_effect=async_api.Error("close failed")
+        )
+        mock_playwright = mock.MagicMock()
+        mock_playwright.stop = mock.AsyncMock()
+
+        mgr = browser.Browser(storage_state_path=self.state_path)
+        mgr._raw_browser = mock_browser
+        mgr._playwright = mock_playwright
+
+        with self.assertRaises(async_api.Error):
+            await mgr.close()
+
+        mock_playwright.stop.assert_called_once()
+        self.assertIsNone(mgr._raw_browser)
+        self.assertIsNone(mgr._playwright)
+
+    async def test_new_context_default_and_disconnected_recovery(self) -> None:
+        """Verifies new_context starts and recovers disconnected browsers."""
         mock_playwright = mock.MagicMock()
         mock_browser = mock.MagicMock()
+        mock_browser.is_connected.return_value = True
         mock_context = mock.MagicMock()
         mock_context.add_init_script = mock.AsyncMock()
-        mock_raw_new_page = mock.AsyncMock()
-        mock_context.new_page = mock_raw_new_page
+        mock_context.new_page = mock.AsyncMock()
 
         mock_playwright.chromium = mock.MagicMock()
         mock_playwright.chromium.launch = mock.AsyncMock(
             return_value=mock_browser
         )
+        mock_playwright.stop = mock.AsyncMock()
         mock_browser.new_context = mock.AsyncMock(return_value=mock_context)
+        mock_browser.close = mock.AsyncMock()
 
         async_pw_mock = mock.MagicMock()
         async_pw_mock.start = mock.AsyncMock(return_value=mock_playwright)
 
-        mgr = browser.Browser()
+        mgr = browser.Browser(storage_state_path=self.state_path)
         with mock.patch(
             "browser.async_api.async_playwright", return_value=async_pw_mock
         ):
+            # Missing state file -> no storage_state kwarg passed
             ctx = await mgr.new_context()
             self.assertEqual(ctx, mock_context)
-            mock_browser.new_context.assert_called_once()
+            self.assertNotIn(
+                "storage_state", mock_browser.new_context.call_args[1]
+            )
             mock_context.add_init_script.assert_called_once_with(
                 browser.STEALTH_SCRIPT
             )
 
+            # Simulate browser crash (is_connected -> False)
+            mock_browser.is_connected.return_value = False
+            await mgr.new_context(storage_state=None)
+            self.assertEqual(mock_playwright.chromium.launch.call_count, 2)
+
+        # Fallback when raw browser object lacks is_connected callable
+        bare_browser = mock.MagicMock(spec=[])
+        mgr._raw_browser = bare_browser
+        self.assertTrue(mgr._is_browser_connected())
+
     async def test_new_context_with_storage_state(self) -> None:
         """Verifies storage state loading when file exists and is valid."""
         mock_browser = mock.MagicMock()
+        mock_browser.is_connected.return_value = True
         mock_context = mock.MagicMock()
         mock_context.add_init_script = mock.AsyncMock()
         mock_browser.new_context = mock.AsyncMock(return_value=mock_context)
 
-        with tempfile.NamedTemporaryFile(
-            mode="w", delete=False, suffix=".json"
-        ) as tmp:
+        with open(self.state_path, "w", encoding="utf-8") as tmp:
             tmp.write('{"cookies": []}')
-            tmp_path = tmp.name
 
-        mgr = browser.Browser(storage_state_path=tmp_path)
+        mgr = browser.Browser(storage_state_path=self.state_path)
         mgr._raw_browser = mock_browser
 
         await mgr.new_context()
         call_kwargs = mock_browser.new_context.call_args[1]
-        self.assertEqual(call_kwargs.get("storage_state"), tmp_path)
+        self.assertEqual(call_kwargs.get("storage_state"), self.state_path)
 
     async def test_new_context_with_invalid_storage_state(self) -> None:
         """Verifies storage state is ignored when JSON file is invalid."""
         mock_browser = mock.MagicMock()
+        mock_browser.is_connected.return_value = True
         mock_context = mock.MagicMock()
         mock_context.add_init_script = mock.AsyncMock()
         mock_browser.new_context = mock.AsyncMock(return_value=mock_context)
 
-        with tempfile.NamedTemporaryFile(
-            mode="w", delete=False, suffix=".json"
-        ) as tmp:
+        with open(self.state_path, "w", encoding="utf-8") as tmp:
             tmp.write("invalid json content")
-            tmp_path = tmp.name
 
-        mgr = browser.Browser(storage_state_path=tmp_path)
+        mgr = browser.Browser(storage_state_path=self.state_path)
         mgr._raw_browser = mock_browser
 
         await mgr.new_context()
@@ -125,21 +190,37 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("storage_state", call_kwargs)
 
     async def test_save_storage_state(self) -> None:
-        """Verifies save_storage_state writes state and handles errors."""
+        """Verifies save_storage_state writes atomically and handles errors."""
         mock_context = mock.MagicMock()
-        mock_context.storage_state = mock.AsyncMock()
-
-        mgr = browser.Browser(storage_state_path="/tmp/test_state.json")
-        await mgr.save_storage_state(mock_context)
-        mock_context.storage_state.assert_called_once_with(
-            path="/tmp/test_state.json"
+        mock_context.storage_state = mock.AsyncMock(
+            return_value={"cookies": [{"name": "a", "value": "1"}]}
         )
 
-        # Error case handled gracefully
+        mgr = browser.Browser(storage_state_path=self.state_path)
+        await mgr.save_storage_state(mock_context)
+        mock_context.storage_state.assert_called_once_with()
+        with open(self.state_path, "r", encoding="utf-8") as handle:
+            saved = json.load(handle)
+        self.assertEqual(saved, {"cookies": [{"name": "a", "value": "1"}]})
+
+        # Playwright error handled gracefully
         mock_context.storage_state = mock.AsyncMock(
             side_effect=async_api.Error("Save failed")
         )
         await mgr.save_storage_state(mock_context)
+
+        # Serialization error cleans up temp file
+        initial_files = set(os.listdir(self.test_dir))
+        mock_context.storage_state = mock.AsyncMock(return_value=object())
+        await mgr.save_storage_state(mock_context)
+        self.assertEqual(set(os.listdir(self.test_dir)), initial_files)
+
+        # NamedTemporaryFile failure before temp_path is set
+        with mock.patch(
+            "tempfile.NamedTemporaryFile", side_effect=OSError("no tmp")
+        ):
+            mock_context.storage_state = mock.AsyncMock(return_value={})
+            await mgr.save_storage_state(mock_context)
 
     async def test_apply_cdp_stealth_success(self) -> None:
         """Verifies apply_cdp_stealth issues Network.setUserAgentOverride."""
@@ -173,6 +254,7 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
     async def test_wrapped_new_page_calls_cdp(self) -> None:
         """Verifies context.new_page wrapped by new_context applies CDP."""
         mock_browser = mock.MagicMock()
+        mock_browser.is_connected.return_value = True
         mock_context = mock.MagicMock()
         mock_context.add_init_script = mock.AsyncMock()
         mock_cdp = mock.MagicMock()
@@ -183,7 +265,7 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         mock_context.new_page = mock.AsyncMock(return_value=mock_page)
         mock_browser.new_context = mock.AsyncMock(return_value=mock_context)
 
-        mgr = browser.Browser()
+        mgr = browser.Browser(storage_state_path=self.state_path)
         mgr._raw_browser = mock_browser
 
         ctx = await mgr.new_context()
@@ -196,7 +278,7 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_browser_new_page_helper(self) -> None:
         """Verifies Browser.new_page creates a page and applies stealth."""
-        mgr = browser.Browser()
+        mgr = browser.Browser(storage_state_path=self.state_path)
         mock_page = mock.MagicMock()
 
         # Case 1: context.new_page already wrapped as _stealth_new_page

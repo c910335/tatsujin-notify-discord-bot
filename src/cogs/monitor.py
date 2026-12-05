@@ -46,6 +46,14 @@ class Monitor(commands.Cog):
         """Background monitoring task to poll public Profiles for updates."""
         print("Heartbeat check started.")
         targets = self.db.get_unique_targets()
+        active_ig_keys = {
+            (username, data.Platform.INSTAGRAM)
+            for platform, username in targets
+            if platform == data.Platform.INSTAGRAM
+        }
+        for stale_key in list(self.last_checked_times):
+            if stale_key not in active_ig_keys:
+                del self.last_checked_times[stale_key]
 
         for platform, username in sorted(targets):
             try:
@@ -89,7 +97,8 @@ class Monitor(commands.Cog):
     def _should_skip_instagram(self, username: str) -> bool:
         """Determines if an Instagram profile check should be skipped.
 
-        Checks both the rate-limit cooldown and check interval timers.
+        Checks both the rate-limit cooldown and check interval timers using
+        a monotonic clock.
 
         Args:
             username: The Instagram username to check.
@@ -97,7 +106,7 @@ class Monitor(commands.Cog):
         Returns:
             True if the check should be skipped, False otherwise.
         """
-        now = time.time()
+        now = time.monotonic()
         if now < self.instagram_cooldown_until:
             remaining = self.instagram_cooldown_until - now
             rem_str = utils.format_duration(remaining)
@@ -107,20 +116,20 @@ class Monitor(commands.Cog):
             )
             return True
 
-        last_checked = self.last_checked_times.get(
-            (username, data.Platform.INSTAGRAM), 0.0
-        )
-        elapsed = now - last_checked
-        if elapsed < config.INSTAGRAM_CHECK_INTERVAL_SECONDS:
-            remaining = config.INSTAGRAM_CHECK_INTERVAL_SECONDS - elapsed
-            rem_str = utils.format_duration(remaining)
-            print(
-                f"[Instagram Interval] Skipping @{username} "
-                f"({rem_str} remaining before next check)."
-            )
-            return True
+        key = (username, data.Platform.INSTAGRAM)
+        last_checked = self.last_checked_times.get(key)
+        if last_checked is not None:
+            elapsed = now - last_checked
+            if elapsed < config.INSTAGRAM_CHECK_INTERVAL_SECONDS:
+                remaining = config.INSTAGRAM_CHECK_INTERVAL_SECONDS - elapsed
+                rem_str = utils.format_duration(remaining)
+                print(
+                    f"[Instagram Interval] Skipping @{username} "
+                    f"({rem_str} remaining before next check)."
+                )
+                return True
 
-        self.last_checked_times[(username, data.Platform.INSTAGRAM)] = now
+        self.last_checked_times[key] = now
         return False
 
     async def _handle_instagram_rate_limit(
@@ -136,7 +145,7 @@ class Monitor(commands.Cog):
             self.current_instagram_cooldown,
             float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
         )
-        self.instagram_cooldown_until = time.time() + effective_cooldown
+        self.instagram_cooldown_until = time.monotonic() + effective_cooldown
         cooldown_str = utils.format_duration(effective_cooldown)
         warning_msg = (
             f"[Instagram Anti-Bot] Rate limit / login wall detected "
@@ -149,6 +158,54 @@ class Monitor(commands.Cog):
             float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
             effective_cooldown * 2.0,
         )
+
+    async def _process_new_post(
+        self,
+        username: str,
+        post: data.PostDict,
+        display_name: str,
+        platform: str | data.Platform,
+    ) -> bool:
+        """Enriches, notifies, and marks a single new post as seen.
+
+        Args:
+            username: The profile username.
+            post: The scraped new post dictionary.
+            display_name: Resolved author display name.
+            platform: Social platform string or enum.
+
+        Returns:
+            True to continue processing remaining new posts, False to abort
+            (e.g., on unsubscribe or Instagram rate limit).
+        """
+        subs = self.db.get_subscriptions_for_user(username, platform=platform)
+        if not subs:
+            return False
+
+        if (
+            platform == data.Platform.INSTAGRAM
+            and any(s.get("include_media", False) for s in subs)
+            and len(post.get("media_urls", [])) <= 1
+        ):
+            try:
+                detailed_post = await scraper.scrape_post_by_id(
+                    self.bot.browser,
+                    post["code"],
+                    platform=data.Platform.INSTAGRAM,
+                )
+                if detailed_post and detailed_post.get("media_urls"):
+                    post["media_urls"] = detailed_post["media_urls"]
+            except scraper.InstagramRateLimitError as e:
+                await self._handle_instagram_rate_limit(username, e)
+                return False
+
+        if not self.db.get_subscriptions_for_user(username, platform=platform):
+            return False
+        await self._send_alerts(username, post, display_name, platform=platform)
+        if not self.db.get_subscriptions_for_user(username, platform=platform):
+            return False
+        self.db.mark_post_seen(username, post["id"], platform=platform)
+        return True
 
     async def _check_profile(
         self,
@@ -177,13 +234,17 @@ class Monitor(commands.Cog):
             await self._handle_instagram_rate_limit(username, e)
             return
 
+        if not posts:
+            print(f"No posts found for @{username}, skipping.")
+            await self._sleep_with_jitter()
+            return
+
         if platform == data.Platform.INSTAGRAM:
             self.current_instagram_cooldown = float(
                 config.INSTAGRAM_CHECK_INTERVAL_SECONDS
             )
 
-        if not posts:
-            print(f"No posts found for @{username}, skipping.")
+        if not self.db.get_subscriptions_for_user(username, platform=platform):
             await self._sleep_with_jitter()
             return
 
@@ -210,32 +271,11 @@ class Monitor(commands.Cog):
         ]
 
         for post in new_posts:
-            # If media is requested by any sub and this is Instagram,
-            # enrich media from the post page.
-            subs = self.db.get_subscriptions_for_user(
-                username, platform=platform
+            should_continue = await self._process_new_post(
+                username, post, display_name, platform
             )
-            if (
-                platform == data.Platform.INSTAGRAM
-                and any(s.get("include_media", False) for s in subs)
-                and len(post.get("media_urls", [])) <= 1
-            ):
-                try:
-                    detailed_post = await scraper.scrape_post_by_id(
-                        self.bot.browser,
-                        post["code"],
-                        platform=data.Platform.INSTAGRAM,
-                    )
-                    if detailed_post and detailed_post.get("media_urls"):
-                        post["media_urls"] = detailed_post["media_urls"]
-                except scraper.InstagramRateLimitError as e:
-                    await self._handle_instagram_rate_limit(username, e)
-                    return
-
-            await self._send_alerts(
-                username, post, display_name, platform=platform
-            )
-            self.db.mark_post_seen(username, post["id"], platform=platform)
+            if not should_continue:
+                return
 
         await self._sleep_with_jitter()
 
@@ -267,11 +307,18 @@ class Monitor(commands.Cog):
 
             payload = utils.format_notification(sub, post, display_name)
             view = utils.get_media_gallery_view(sub, post, payload)
+            allowed_mentions = utils.build_allowed_mentions(
+                sub.get("mention", "")
+            )
             try:
                 if view is not None:
-                    await channel.send(view=view)
+                    await channel.send(
+                        view=view, allowed_mentions=allowed_mentions
+                    )
                 else:
-                    await channel.send(payload)
+                    await channel.send(
+                        payload, allowed_mentions=allowed_mentions
+                    )
                 print(
                     f"Sent notification to channel {sub['channel_id']} "
                     f"for post {post['url']}"
@@ -291,7 +338,10 @@ class Monitor(commands.Cog):
             channel = self.bot.get_channel(config.ADMIN_CHANNEL_ID)
             if not channel:
                 channel = await self.bot.fetch_channel(config.ADMIN_CHANNEL_ID)
-            await channel.send(message)
+            bounded = message[:1997] + "..." if len(message) > 2000 else message
+            await channel.send(
+                bounded, allowed_mentions=discord.AllowedMentions.none()
+            )
         except (discord.DiscordException, OSError) as e:
             print(f"Failed to report error to admin channel: {e}")
 

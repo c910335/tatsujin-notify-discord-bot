@@ -1,4 +1,4 @@
-"""Unit tests for Threads scraper and post extraction logic."""
+"""Unit tests for Threads and Instagram scraper and extraction logic."""
 
 # pylint: disable=protected-access,too-many-public-methods
 
@@ -11,7 +11,7 @@ import scraper
 
 
 class ScraperTest(unittest.IsolatedAsyncioTestCase):
-    """Test cases for Threads profile HTML and state structure parsing."""
+    """Test cases for Threads and Instagram scraping and HTML extraction."""
 
     def test_find_key_in_dict(self) -> None:
         """Verifies find_key_in_dict recursion searches correctly."""
@@ -302,8 +302,9 @@ class ScraperTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(posts[1]["id"], "1000_123")
 
     def test_get_numerical_id(self) -> None:
-        """Verifies _get_numerical_id parsing behavior."""
+        """Verifies get_numerical_id parsing behavior."""
         self.assertEqual(scraper.get_numerical_id({"id": "12345_678"}), 12345)
+        self.assertEqual(scraper.get_numerical_id({"id": 98765}), 98765)
         self.assertEqual(scraper.get_numerical_id({"id": "abc_678"}), 0)
         self.assertEqual(scraper.get_numerical_id({"id": ""}), 0)
         self.assertEqual(scraper.get_numerical_id({}), 0)
@@ -356,9 +357,7 @@ class ScraperTest(unittest.IsolatedAsyncioTestCase):
             mock_page.close.assert_called_once()
 
     async def test_scrape_user_posts_handles_selector_timeout(self) -> None:
-        """Verifies scrape_user_posts handles selector timeout and scroll
-        retry.
-        """
+        """Verifies scrape_user_posts handles selector timeout and retry."""
         mock_browser = mock.AsyncMock()
         mock_context = mock.MagicMock()
         mock_page = mock.MagicMock()
@@ -494,30 +493,51 @@ class ScraperTest(unittest.IsolatedAsyncioTestCase):
         # 2. _parse_post with missing id
         self.assertIsNone(scraper.threads._parse_post({"code": "C123"}))
 
-        # 2b. _parse_post with user explicitly None
+        # 2b. _parse_post with user explicitly None and caption text None
         parsed_null_user = scraper.threads._parse_post(
-            {"id": "p_null", "code": "C_null", "user": None}
+            {
+                "id": 12345,
+                "code": "C_null",
+                "user": None,
+                "caption": {"text": None},
+                "image_versions2": None,
+                "text_post_app_info": None,
+            }
         )
         self.assertIsNotNone(parsed_null_user)
-        self.assertIsNone(parsed_null_user["username"])
+        self.assertEqual(parsed_null_user["id"], "12345")
+        self.assertEqual(parsed_null_user["username"], "")
+        self.assertEqual(parsed_null_user["display_name"], "")
+        self.assertEqual(parsed_null_user["text"], "")
+        self.assertIsNone(parsed_null_user["url"])
 
-        # 3. extract_threads_posts_from_html with invalid or empty JSON
+        # 2c. extract_single_media_url / extract_media defensive checks
+        self.assertIsNone(scraper.extract_single_media_url("not_a_dict"))
+        self.assertEqual(
+            scraper.extract_media(
+                {
+                    "carousel_media": [
+                        {"image_versions2": None},
+                        {"video_versions": ["not_a_dict"]},
+                    ],
+                    "text_post_app_info": {"linked_inline_media": {}},
+                }
+            ),
+            [],
+        )
+
+        # 3. extract_threads_posts_from_html with invalid, partial, and
+        # overlapping thread_items + media payloads
         mock_html = """
         <html>
-            <!-- empty script -->
             <script type="application/json">   </script>
-
-            <!-- invalid JSON -->
             <script type="application/json">{invalid}</script>
-
-            <!-- thread_items is not a list -->
             <script type="application/json">
             {"thread_items": "should_be_list"}
             </script>
-
-            <!-- item in thread_items list is not a dict or missing post -->
             <script type="application/json">
-            {"thread_items": ["not_a_dict", {"missing_post": true}]}
+            {"thread_items": ["not_a_dict", {"missing_post": true},
+             {"post": {"id": "no_code"}}], "media": ["bad", {"id": "no_code"}]}
             </script>
         </html>
         """
@@ -814,9 +834,7 @@ class ScraperTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(post["code"], "DdEo7DPG8x2")
 
     async def test_scrape_post_by_id_instagram_nav_failure(self) -> None:
-        """Verifies scrape_post_by_id handles navigation failure for
-        Instagram.
-        """
+        """Verifies scrape_post_by_id handles Instagram navigation failure."""
         mock_browser = mock.MagicMock()
         mock_context = mock.MagicMock()
         mock_page = mock.MagicMock()
@@ -948,12 +966,30 @@ class ScraperTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(page, mock_page)
         mock_browser.save_storage_state.assert_called_once_with(mock_context)
 
-        # 2. Failing save_storage_state is safely suppressed
+        # 2. Failing save_storage_state with OSError is safely suppressed
         mock_browser.save_storage_state = mock.AsyncMock(
-            side_effect=Exception("Disk Error")
+            side_effect=OSError("Disk Error")
         )
         async with scraper.common.open_page(
             mock_browser, "https://example.com"
+        ) as page:
+            self.assertEqual(page, mock_page)
+
+        # 3. Error inside context body skips save_storage_state (no poisoned
+        # cookies saved on rate limit)
+        mock_browser.save_storage_state = mock.AsyncMock()
+        with self.assertRaises(scraper.InstagramRateLimitError):
+            async with scraper.common.open_page(
+                mock_browser, "https://example.com"
+            ):
+                raise scraper.InstagramRateLimitError("rate limited")
+        mock_browser.save_storage_state.assert_not_called()
+
+        # 4. Browser without save_storage_state attribute is handled cleanly
+        bare_browser = mock.MagicMock(spec=["new_context"])
+        bare_browser.new_context = mock.AsyncMock(return_value=mock_context)
+        async with scraper.common.open_page(
+            bare_browser, "https://example.com"
         ) as page:
             self.assertEqual(page, mock_page)
 

@@ -46,7 +46,7 @@ async def scrape_user_posts(
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
     """
-    if platform == data.Platform.INSTAGRAM:
+    if str(platform).strip().lower() == data.Platform.INSTAGRAM:
         return await scrape_instagram_user_posts(browser_inst, username)
     return await scrape_threads_user_posts(browser_inst, username)
 
@@ -69,7 +69,7 @@ async def scrape_post_by_id(
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
     """
-    if platform == data.Platform.INSTAGRAM:
+    if str(platform).strip().lower() == data.Platform.INSTAGRAM:
         return await scrape_instagram_post_by_id(browser_inst, post_id)
     return await scrape_threads_post_by_id(browser_inst, post_id)
 

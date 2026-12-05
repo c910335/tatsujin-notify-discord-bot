@@ -49,6 +49,21 @@ class NotifyBotTest(unittest.IsolatedAsyncioTestCase):
                 mock_close.assert_called_once()
                 mock_super_close.assert_called_once()
 
+    async def test_close_still_calls_super_on_browser_error(self) -> None:
+        """Verifies super().close() runs even if browser.close() fails."""
+        bot_instance = bot.NotifyBot()
+        with mock.patch(
+            "browser.Browser.close",
+            new_callable=mock.AsyncMock,
+            side_effect=RuntimeError("browser close error"),
+        ):
+            with mock.patch(
+                "discord.ext.commands.Bot.close", new_callable=mock.AsyncMock
+            ) as mock_super_close:
+                with self.assertRaises(RuntimeError):
+                    await bot_instance.close()
+                mock_super_close.assert_called_once()
+
     async def test_on_ready(self) -> None:
         """Verifies on_ready event prints logging information."""
         bot_instance = bot.NotifyBot()

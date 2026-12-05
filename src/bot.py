@@ -26,8 +26,10 @@ class NotifyBot(commands.Bot):
 
     async def close(self) -> None:
         """Closes the bot connection and cleans up external resources."""
-        await self.browser.close()
-        await super().close()
+        try:
+            await self.browser.close()
+        finally:
+            await super().close()
 
     async def on_ready(self) -> None:
         """Handles bot ready event."""

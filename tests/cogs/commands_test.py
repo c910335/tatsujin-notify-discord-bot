@@ -1,7 +1,6 @@
 """Unit tests for Commands slash commands cog."""
 
-# pylint: disable=protected-access,duplicate-code,consider-using-with
-# pylint: disable=too-many-public-methods
+# pylint: disable=duplicate-code,too-many-public-methods
 
 import os
 import tempfile
@@ -22,15 +21,29 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         """Sets up custom testing file paths and mock bot context."""
-        self.test_dir = self.enterContext(tempfile.TemporaryDirectory())
-        data.DataStore.DATA_FILE = os.path.join(
-            self.test_dir, "test_commands_data.json"
+        self.test_dir = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         )
-        data.DataStore.SEEN_FILE = os.path.join(
-            self.test_dir, "test_commands_seen.json"
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "DATA_FILE",
+                os.path.join(self.test_dir, "test_commands_data.json"),
+            )
         )
-        data.DataStore.DISPLAY_NAMES_FILE = os.path.join(
-            self.test_dir, "test_commands_display_names.json"
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "SEEN_FILE",
+                os.path.join(self.test_dir, "test_commands_seen.json"),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "DISPLAY_NAMES_FILE",
+                os.path.join(self.test_dir, "test_commands_display_names.json"),
+            )
         )
 
         # Initialize clean data store
@@ -384,7 +397,7 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(choices), 1)
         self.assertEqual(choices[0].name, "達人 (@c910335)")
-        self.assertEqual(choices[0].value, "c910335")
+        self.assertEqual(choices[0].value, "https://www.threads.com/@c910335")
 
         # Test autocomplete message
         msg_choices = await self.commands_cog.autocomplete_message(
@@ -541,6 +554,23 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         mock_interaction.followup.send.assert_called_once()
         sent_msg = mock_interaction.followup.send.call_args[0][0]
         self.assertIn("hello 達人 https://url", sent_msg)
+        # Unsubscribed author should NOT pollute display_names cache
+        self.assertEqual(self.db.get_display_name("c910335"), "c910335")
+
+        # Subscribed author DOES update display_names cache
+        self.db.add_subscription("c910335", 111, 222, "msg", "", False)
+        with mock.patch.object(config, "ADMIN_CHANNEL_ID", 0):
+            with mock.patch(
+                "scraper.scrape_post_by_id", return_value=post_data
+            ):
+                await self.commands_cog.test_post.callback(
+                    self.commands_cog,
+                    interaction=mock_interaction,
+                    post_id="DH_eOgcSUww",
+                    message="hello {name} {url}",
+                    mention=None,
+                    include_media=False,
+                )
         self.assertEqual(self.db.get_display_name("c910335"), "達人")
 
     async def test_post_command_success_with_media(self) -> None:
@@ -794,9 +824,7 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(subs), 0)
 
     async def test_test_notify_instagram_with_media_enrichment(self) -> None:
-        """Verifies /test enriches media carousel for Instagram
-        subscriptions.
-        """
+        """Verifies /test enriches Instagram media carousels when enabled."""
         self.db.add_subscription(
             "nasa",
             111,
@@ -944,7 +972,7 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(len(choices), 1)
         self.assertEqual(choices[0].name, "[Instagram] NASA Official (@nasa)")
-        self.assertEqual(choices[0].value, "nasa")
+        self.assertEqual(choices[0].value, "https://www.instagram.com/nasa/")
 
 
 if __name__ == "__main__":

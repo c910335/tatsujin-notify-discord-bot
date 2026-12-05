@@ -40,7 +40,7 @@ def _extract_profile_info_from_scripts(
         target_username: Target profile username fallback.
 
     Returns:
-        A tuple of (full_name, username) if found, otherwise None.
+        A tuple of (full_name, username), where either element may be None.
     """
     profile_display_name: str | None = None
     resolved_username = target_username

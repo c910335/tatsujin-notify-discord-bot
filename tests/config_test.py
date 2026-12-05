@@ -1,5 +1,7 @@
 """Unit tests for configuration loading logic."""
 
+# pylint: disable=protected-access
+
 import importlib
 import os
 import sys
@@ -25,7 +27,7 @@ class ConfigTest(unittest.TestCase):
     def test_load_env_loads_successfully(self) -> None:
         """Verifies that config loads settings via python-dotenv load_dotenv."""
 
-        def mock_load_dotenv():
+        def mock_load_dotenv() -> bool:
             """Mocks the load_dotenv call to set test variables."""
             os.environ["TNDB_DISCORD_TOKEN"] = "dotenv_token"
             os.environ["TNDB_ADMIN_CHANNEL_ID"] = "987654"
@@ -58,6 +60,35 @@ class ConfigTest(unittest.TestCase):
             importlib.reload(config)
             self.assertEqual(config.INSTAGRAM_MAX_COOLDOWN_SECONDS, 43200)
             self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 1200)
+
+    def test_blank_and_clamped_env_values(self) -> None:
+        """Verifies blank values fall back and unsafe values are clamped."""
+        env = {
+            "TNDB_ADMIN_CHANNEL_ID": "   ",
+            "TNDB_HEARTBEAT_DELAY_SECONDS": "0",
+            "TNDB_HEARTBEAT_JITTER_SECONDS": "-5.0",
+            "TNDB_CHECK_DELAY_SECONDS": "-1",
+            "TNDB_CHECK_JITTER_SECONDS": "",
+            "TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS": "0",
+            "TNDB_INSTAGRAM_MAX_COOLDOWN_SECONDS": "-10",
+        }
+        with mock.patch.dict(os.environ, env, clear=True):
+            importlib.reload(config)
+            self.assertEqual(config.ADMIN_CHANNEL_ID, 0)
+            self.assertEqual(config.HEARTBEAT_DELAY_SECONDS, 1)
+            self.assertEqual(config.HEARTBEAT_JITTER_SECONDS, 0.0)
+            self.assertEqual(config.CHECK_DELAY_SECONDS, 0.0)
+            self.assertEqual(config.CHECK_JITTER_SECONDS, 2.5)
+            self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 1)
+            self.assertEqual(config.INSTAGRAM_MAX_COOLDOWN_SECONDS, 1)
+
+    def test_unbounded_env_parsers(self) -> None:
+        """Verifies _get_int_env and _get_float_env without min_value."""
+        with mock.patch.dict(
+            os.environ, {"TEST_INT": "-5", "TEST_FLT": "-2.5"}, clear=False
+        ):
+            self.assertEqual(config._get_int_env("TEST_INT", 1), -5)
+            self.assertEqual(config._get_float_env("TEST_FLT", 1.0), -2.5)
 
 
 if __name__ == "__main__":

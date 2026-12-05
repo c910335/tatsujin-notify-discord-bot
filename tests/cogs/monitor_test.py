@@ -1,6 +1,6 @@
 """Unit tests for Monitor background polling loop cog."""
 
-# pylint: disable=protected-access,duplicate-code,consider-using-with
+# pylint: disable=protected-access,duplicate-code
 
 import os
 import tempfile
@@ -22,15 +22,32 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
     def setUp(self) -> None:
         """Sets up custom testing file paths and mock bot context."""
-        self.test_dir = self.enterContext(tempfile.TemporaryDirectory())
-        data.DataStore.DATA_FILE = os.path.join(
-            self.test_dir, "test_monitor_data.json"
+        self.test_dir = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         )
-        data.DataStore.SEEN_FILE = os.path.join(
-            self.test_dir, "test_monitor_seen.json"
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "DATA_FILE",
+                os.path.join(self.test_dir, "test_monitor_data.json"),
+            )
         )
-        data.DataStore.DISPLAY_NAMES_FILE = os.path.join(
-            self.test_dir, "test_monitor_display_names.json"
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "SEEN_FILE",
+                os.path.join(self.test_dir, "test_monitor_seen.json"),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "DISPLAY_NAMES_FILE",
+                os.path.join(self.test_dir, "test_monitor_display_names.json"),
+            )
+        )
+        self.enterContext(
+            mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)
         )
 
         # Initialize clean data store
@@ -100,7 +117,14 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
         self.mock_bot.get_channel.assert_called_once_with(999)
         self.mock_bot.fetch_channel.assert_called_once_with(999)
-        mock_channel.send.assert_called_once_with("Traceback error details")
+        mock_channel.send.assert_called_once()
+        self.assertEqual(
+            mock_channel.send.call_args[0][0], "Traceback error details"
+        )
+        self.assertEqual(
+            mock_channel.send.call_args[1]["allowed_mentions"].to_dict(),
+            discord.AllowedMentions.none().to_dict(),
+        )
 
     async def test_monitor_loop_exception_reporting(self) -> None:
         """Verifies monitor loop logs and reports errors to admin channel."""
@@ -134,7 +158,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         # 1. No posts found
         with mock.patch("scraper.scrape_user_posts", return_value=[]):
             await self.monitor_cog._check_profile("c910335")
-        self.assertNotIn("c910335", self.db.seen_posts)
+        self.assertFalse(self.db.has_seen_posts_entry("c910335"))
 
         # 2. Newly subscribed user (initializes seen cache without alerting)
         self.db.add_subscription("c910335", 111, 222, "msg", "", False)
@@ -208,7 +232,12 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
         self.mock_bot.get_channel.assert_called_once_with(999)
         self.mock_bot.fetch_channel.assert_not_called()
-        mock_channel.send.assert_called_once_with("Some error")
+        mock_channel.send.assert_called_once()
+        self.assertEqual(mock_channel.send.call_args[0][0], "Some error")
+        self.assertEqual(
+            mock_channel.send.call_args[1]["allowed_mentions"].to_dict(),
+            discord.AllowedMentions.none().to_dict(),
+        )
 
     async def test_monitor_report_error_exception_grace(self) -> None:
         """Verifies report_error handles exceptions gracefully."""
@@ -398,11 +427,36 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
             )
 
-            # Successful Instagram scrape resets cooldown back to base
+            # Empty Instagram scrape does NOT reset backoff
             self.monitor_cog.instagram_cooldown_until = 0.0
             self.monitor_cog.last_checked_times.clear()
             with mock.patch(
                 "scraper.scrape_user_posts", return_value=[]
+            ) as mock_empty:
+                await self.monitor_cog._check_profile(
+                    "nasa", platform="instagram"
+                )
+                mock_empty.assert_called_once()
+                self.assertEqual(
+                    self.monitor_cog.current_instagram_cooldown,
+                    float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
+                )
+
+            # Successful non-empty Instagram scrape resets cooldown to base
+            self.monitor_cog.instagram_cooldown_until = 0.0
+            self.monitor_cog.last_checked_times.clear()
+            sample_post: data.PostDict = {
+                "id": "ig_ok_1",
+                "code": "OK1",
+                "username": "nasa",
+                "display_name": "NASA",
+                "text": "hi",
+                "timestamp": 1700000000,
+                "url": "https://www.instagram.com/p/OK1/",
+                "media_urls": [],
+            }
+            with mock.patch(
+                "scraper.scrape_user_posts", return_value=[sample_post]
             ) as mock_success:
                 await self.monitor_cog._check_profile(
                     "nasa", platform="instagram"
@@ -414,7 +468,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 )
 
             # Threads check is NOT blocked by Instagram cooldown
-            self.monitor_cog.instagram_cooldown_until = time.time() + 3600
+            self.monitor_cog.instagram_cooldown_until = time.monotonic() + 3600
             with mock.patch(
                 "scraper.scrape_user_posts", return_value=[]
             ) as mock_scrape_threads:
@@ -541,13 +595,133 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
             # 3. Check after interval elapses executes scraper again
             future_time = (
-                time.time() + config.INSTAGRAM_CHECK_INTERVAL_SECONDS + 10
+                time.monotonic() + config.INSTAGRAM_CHECK_INTERVAL_SECONDS + 10
             )
-            with mock.patch("time.time", return_value=future_time):
+            with mock.patch("time.monotonic", return_value=future_time):
                 await self.monitor_cog._check_profile(
                     "nasa", platform="instagram"
                 )
                 self.assertEqual(mock_scrape.call_count, 2)
+
+    async def test_monitor_toctou_unsubscribe_and_pruning(self) -> None:
+        """Verifies unsubscribe race safety, stale pruning, and error cap."""
+        # Stale Instagram last_checked_times pruned by monitor_loop
+        self.monitor_cog.last_checked_times[("stale_ig", "instagram")] = 1.0
+        self.db.add_subscription(
+            "active_ig", 111, 222, "msg", "", False, platform="instagram"
+        )
+        self.monitor_cog.last_checked_times[("active_ig", "instagram")] = 1.0
+        with mock.patch.object(
+            self.monitor_cog, "_check_profile", side_effect=Exception("Boom")
+        ):
+            with mock.patch.object(
+                self.monitor_cog, "report_error"
+            ) as mock_report:
+                with mock.patch.object(
+                    self.monitor_cog, "before_monitor", return_value=None
+                ):
+                    await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
+        self.assertNotIn(
+            ("stale_ig", "instagram"), self.monitor_cog.last_checked_times
+        )
+        self.assertIn(
+            ("active_ig", "instagram"), self.monitor_cog.last_checked_times
+        )
+        self.assertIn(
+            "Error scraping Instagram @active_ig",
+            mock_report.call_args[0][0],
+        )
+
+        # Unsubscribe during post enrichment stops alert & seen_posts write
+        self.db.add_subscription(
+            "nasa",
+            111,
+            222,
+            "msg",
+            "",
+            False,
+            include_media=True,
+            platform="instagram",
+        )
+        self.db.init_user_seen_posts("nasa", ["old"], platform="instagram")
+        post1: data.PostDict = {
+            "id": "p_new_1",
+            "code": "C1",
+            "username": "nasa",
+            "display_name": "NASA",
+            "text": "t",
+            "timestamp": 2,
+            "url": "https://www.instagram.com/p/C1/",
+            "media_urls": ["https://a.jpg"],
+        }
+        post2: data.PostDict = {**post1, "id": "p_new_2", "code": "C2"}
+
+        async def _enrich_and_unsub(*_args: object, **_kwargs: object) -> None:
+            self.db.remove_subscription("nasa", 111, platform="instagram")
+            return None
+
+        self.monitor_cog.last_checked_times.clear()
+        with mock.patch(
+            "scraper.scrape_user_posts", return_value=[post2, post1]
+        ):
+            with mock.patch(
+                "scraper.scrape_post_by_id", side_effect=_enrich_and_unsub
+            ):
+                await self.monitor_cog._check_profile(
+                    "nasa", platform="instagram"
+                )
+        self.assertFalse(
+            self.db.has_seen_posts_entry("nasa", platform="instagram")
+        )
+
+        # Unsubscribe during _send_alerts prevents orphaned seen_posts entry
+        self.db.add_subscription("u2", 111, 222, "msg", "", False)
+        self.db.init_user_seen_posts("u2", ["old"])
+
+        async def _send_and_unsub(*_args: object, **_kwargs: object) -> None:
+            self.db.remove_subscription("u2", 111)
+
+        with mock.patch(
+            "scraper.scrape_user_posts", return_value=[post2, post1]
+        ):
+            with mock.patch.object(
+                self.monitor_cog, "_send_alerts", side_effect=_send_and_unsub
+            ) as mock_send:
+                await self.monitor_cog._check_profile("u2")
+        self.assertEqual(mock_send.call_count, 1)
+        self.assertFalse(self.db.has_seen_posts_entry("u2"))
+
+        # Unsubscribe between two new posts breaks on loop re-check
+        self.db.add_subscription("u3", 111, 222, "msg", "", False)
+        self.db.init_user_seen_posts("u3", ["old"])
+        self.db.add_subscription("u3", 333, 222, "msg", "", False)
+
+        def _remove_after_mark(
+            username: str, post_id: str, platform: str = "threads"
+        ) -> None:
+            orig_mark(username, post_id, platform=platform)
+            self.db.remove_subscription("u3", 111)
+            self.db.remove_subscription("u3", 333)
+
+        orig_mark = self.db.mark_post_seen
+        with mock.patch(
+            "scraper.scrape_user_posts", return_value=[post2, post1]
+        ):
+            with mock.patch.object(
+                self.monitor_cog, "_send_alerts", new_callable=mock.AsyncMock
+            ) as mock_send_u3:
+                with mock.patch.object(
+                    self.db, "mark_post_seen", side_effect=_remove_after_mark
+                ):
+                    await self.monitor_cog._check_profile("u3")
+        self.assertEqual(mock_send_u3.call_count, 1)
+
+        # report_error truncates messages > 2000 chars
+        mock_channel = mock.AsyncMock()
+        self.mock_bot.get_channel.return_value = mock_channel
+        with mock.patch.object(config, "ADMIN_CHANNEL_ID", 999):
+            await self.monitor_cog.report_error("E" * 2500)
+        self.assertEqual(len(mock_channel.send.call_args[0][0]), 2000)
 
 
 if __name__ == "__main__":

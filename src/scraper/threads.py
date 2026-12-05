@@ -17,8 +17,8 @@ def _parse_post(post_data: dict[str, Any]) -> data.PostDict | None:
         post_data: A raw post dictionary from the Threads API JSON payload.
 
     Returns:
-        A PostDict with extracted fields, or None if the
-        input is invalid or missing a post ID.
+        A PostDict with extracted fields, or None if the input is invalid or
+        missing a post ID or shortcode.
     """
     if not isinstance(post_data, dict):
         return None
@@ -27,26 +27,30 @@ def _parse_post(post_data: dict[str, Any]) -> data.PostDict | None:
     if not post_id or not code:
         return None
 
+    post_id_str = str(post_id)
+    code_str = str(code)
     user = post_data.get("user") or {}
-    username = user.get("username")
-    display_name = user.get("full_name") or username
+    username = (user.get("username") if isinstance(user, dict) else None) or ""
+    display_name = (
+        user.get("full_name") if isinstance(user, dict) else None
+    ) or username
     timestamp = post_data.get("taken_at") or 0
 
     caption = post_data.get("caption") or {}
-    text = caption.get("text", "")
+    text = (caption.get("text") if isinstance(caption, dict) else None) or ""
 
     media_urls = common.extract_media(post_data)
 
     return {
-        "id": post_id,
-        "code": code,
+        "id": post_id_str,
+        "code": code_str,
         "username": username,
         "display_name": display_name,
         "text": text,
         "timestamp": timestamp,
         "url": (
-            f"https://www.threads.com/@{username}/post/{code}"
-            if username and code
+            f"https://www.threads.com/@{username}/post/{code_str}"
+            if username
             else None
         ),
         "media_urls": media_urls,
@@ -76,12 +80,11 @@ def _extract_posts_from_data_dict(
 
     media_items = common.find_key_in_dict(data_dict, "media")
     for media in media_items:
-        if isinstance(media, dict) and media.get("id") and media.get("code"):
-            parsed = _parse_post(media)
-            if parsed:
-                existing = unique_posts.get(parsed["id"])
-                if not existing or (not existing["text"] and parsed["text"]):
-                    unique_posts[parsed["id"]] = parsed
+        parsed = _parse_post(media)
+        if parsed:
+            existing = unique_posts.get(parsed["id"])
+            if not existing or (not existing["text"] and parsed["text"]):
+                unique_posts[parsed["id"]] = parsed
 
 
 def extract_threads_posts_from_html(

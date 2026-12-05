@@ -37,7 +37,7 @@ jobs:
       env:
         PYTHONPATH: src
       run: |
-        coverage run --source=src -m unittest discover -s tests -p "*_test.py" -t .
+        coverage run --branch --source=src -m unittest discover -s tests -p "*_test.py" -t .
         coverage report -m
 
     - name: Run Black code formatter check

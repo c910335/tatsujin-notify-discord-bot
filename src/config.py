@@ -9,35 +9,80 @@ import dotenv
 if "unittest" not in sys.modules:
     dotenv.load_dotenv()
 
+
+def _get_int_env(name: str, default: int, min_value: int | None = None) -> int:
+    """Reads an integer environment variable with fallback and clamping.
+
+    Args:
+        name: Environment variable name.
+        default: Default integer if unset or blank.
+        min_value: Optional inclusive lower bound.
+
+    Returns:
+        Parsed and clamped integer value.
+    """
+    raw = os.getenv(name, "").strip()
+    value = int(raw) if raw else default
+    if min_value is not None:
+        return max(min_value, value)
+    return value
+
+
+def _get_float_env(
+    name: str, default: float, min_value: float | None = None
+) -> float:
+    """Reads a float environment variable with fallback and clamping.
+
+    Args:
+        name: Environment variable name.
+        default: Default float if unset or blank.
+        min_value: Optional inclusive lower bound.
+
+    Returns:
+        Parsed and clamped float value.
+    """
+    raw = os.getenv(name, "").strip()
+    value = float(raw) if raw else default
+    if min_value is not None:
+        return max(min_value, value)
+    return value
+
+
 # Discord Bot Token
 DISCORD_TOKEN = os.getenv("TNDB_DISCORD_TOKEN", "YOUR_DISCORD_TOKEN_HERE")
 
 # Discord channel ID to report bot errors to (admin channel)
-ADMIN_CHANNEL_ID = int(os.getenv("TNDB_ADMIN_CHANNEL_ID", "0"))
+ADMIN_CHANNEL_ID = _get_int_env("TNDB_ADMIN_CHANNEL_ID", 0, min_value=0)
 
 # How often to check for updates (in seconds)
-HEARTBEAT_DELAY_SECONDS = int(os.getenv("TNDB_HEARTBEAT_DELAY_SECONDS", "300"))
+HEARTBEAT_DELAY_SECONDS = _get_int_env(
+    "TNDB_HEARTBEAT_DELAY_SECONDS", 300, min_value=1
+)
 
 # Maximum random jitter to add/subtract from heartbeat interval (in seconds)
-HEARTBEAT_JITTER_SECONDS = float(
-    os.getenv("TNDB_HEARTBEAT_JITTER_SECONDS", "30.0")
+HEARTBEAT_JITTER_SECONDS = _get_float_env(
+    "TNDB_HEARTBEAT_JITTER_SECONDS", 30.0, min_value=0.0
 )
 
 # Cooldown sleep between checking individual targets (in seconds)
-CHECK_DELAY_SECONDS = float(os.getenv("TNDB_CHECK_DELAY_SECONDS", "5"))
+CHECK_DELAY_SECONDS = _get_float_env(
+    "TNDB_CHECK_DELAY_SECONDS", 5.0, min_value=0.0
+)
 
 # Maximum random jitter to add to check delay (in seconds)
-CHECK_JITTER_SECONDS = float(os.getenv("TNDB_CHECK_JITTER_SECONDS", "2.5"))
+CHECK_JITTER_SECONDS = _get_float_env(
+    "TNDB_CHECK_JITTER_SECONDS", 2.5, min_value=0.0
+)
 
 # Check interval for Instagram profiles (in seconds) to avoid rate limits;
 # also serves as the base cooldown duration for exponential backoff.
-INSTAGRAM_CHECK_INTERVAL_SECONDS = int(
-    os.getenv("TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS", "1200")
+INSTAGRAM_CHECK_INTERVAL_SECONDS = _get_int_env(
+    "TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS", 1200, min_value=1
 )
 
 # Maximum cooldown cap for exponential backoff on Instagram rate limits
-INSTAGRAM_MAX_COOLDOWN_SECONDS = int(
-    os.getenv("TNDB_INSTAGRAM_MAX_COOLDOWN_SECONDS", "43200")
+INSTAGRAM_MAX_COOLDOWN_SECONDS = _get_int_env(
+    "TNDB_INSTAGRAM_MAX_COOLDOWN_SECONDS", 43200, min_value=1
 )
 
 # Predefined message templates offered as autocomplete choices for /subscribe

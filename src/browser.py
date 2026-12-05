@@ -1,10 +1,13 @@
 """Playwright browser instance proxy/wrapper."""
 
+import asyncio
 import json
 import os
 from typing import Any
 
 from playwright import async_api
+
+import data
 
 CDP_UA_OVERRIDE: dict[str, Any] = {
     "userAgent": (
@@ -60,6 +63,25 @@ Object.defineProperty(navigator, 'languages', {
 """
 
 
+def _is_valid_json_file(filepath: str) -> bool:
+    """Checks whether filepath exists and contains valid JSON.
+
+    Args:
+        filepath: Path to validate.
+
+    Returns:
+        True if the file exists and parses as valid JSON, False otherwise.
+    """
+    if not os.path.isfile(filepath):
+        return False
+    try:
+        with open(filepath, "r", encoding="utf-8") as handle:
+            json.load(handle)
+        return True
+    except (json.JSONDecodeError, OSError):
+        return False
+
+
 class Browser:
     """Wraps a Playwright browser instance.
 
@@ -75,47 +97,81 @@ class Browser:
         self._playwright: async_api.Playwright | None = None
         self._raw_browser: async_api.Browser | None = None
         self._storage_state_path = storage_state_path
+        self._start_lock = asyncio.Lock()
+        self._state_lock = asyncio.Lock()
+
+    def _is_browser_connected(self) -> bool:
+        """Returns True if the underlying Playwright browser is active.
+
+        Returns:
+            True when `_raw_browser` exists and reports connected.
+        """
+        if self._raw_browser is None:
+            return False
+        if hasattr(self._raw_browser, "is_connected"):
+            return bool(self._raw_browser.is_connected())
+        return True
 
     async def start(self) -> None:
         """Starts Playwright and launches the Chromium browser."""
-        if self._raw_browser is not None:
-            return
+        async with self._start_lock:
+            if self._is_browser_connected():
+                return
 
-        self._playwright = await async_api.async_playwright().start()
-        self._raw_browser = await self._playwright.chromium.launch(
-            headless=True,
-            args=[
-                "--headless=new",
-                "--disable-blink-features=AutomationControlled",
-                "--disable-features=IsolateOrigins,site-per-process",
-                "--no-sandbox",
-                "--disable-dev-shm-usage",
-                "--disable-infobars",
-                "--window-size=1920,1080",
-            ],
-        )
+            if self._raw_browser is not None or self._playwright is not None:
+                await self.close()
+
+            playwright = await async_api.async_playwright().start()
+            try:
+                raw_browser = await playwright.chromium.launch(
+                    headless=True,
+                    args=[
+                        "--headless=new",
+                        "--disable-blink-features=AutomationControlled",
+                        "--disable-features=IsolateOrigins,site-per-process",
+                        "--no-sandbox",
+                        "--disable-dev-shm-usage",
+                        "--disable-infobars",
+                        "--window-size=1920,1080",
+                    ],
+                )
+            except Exception:
+                await playwright.stop()
+                raise
+
+            self._playwright = playwright
+            self._raw_browser = raw_browser
 
     async def close(self) -> None:
         """Closes the browser and stops Playwright."""
-        if self._raw_browser is not None:
-            await self._raw_browser.close()
-            self._raw_browser = None
-        if self._playwright is not None:
-            await self._playwright.stop()
-            self._playwright = None
+        raw_browser = self._raw_browser
+        playwright = self._playwright
+        self._raw_browser = None
+        self._playwright = None
+
+        try:
+            if raw_browser is not None:
+                await raw_browser.close()
+        finally:
+            if playwright is not None:
+                await playwright.stop()
 
     async def save_storage_state(
         self, context: async_api.BrowserContext
     ) -> None:
-        """Saves current browser storage state (cookies/origins) to disk.
+        """Atomically saves current browser storage state to disk.
 
         Args:
             context: The BrowserContext to extract storage state from.
         """
-        try:
-            await context.storage_state(path=self._storage_state_path)
-        except (async_api.Error, OSError) as e:
-            print(f"[Browser Notice] Failed to save storage state: {e}")
+        async with self._state_lock:
+            try:
+                state = await context.storage_state()
+                await asyncio.to_thread(
+                    data.atomic_write_json, self._storage_state_path, state
+                )
+            except (async_api.Error, OSError, TypeError, ValueError) as e:
+                print(f"[Browser Notice] Failed to save storage state: {e}")
 
     @staticmethod
     async def apply_cdp_stealth(
@@ -161,7 +217,7 @@ class Browser:
         Returns:
             A new BrowserContext instance with stealth and persisted state.
         """
-        if self._raw_browser is None:
+        if not self._is_browser_connected():
             await self.start()
 
         assert self._raw_browser is not None
@@ -185,15 +241,12 @@ class Browser:
                 "Accept-Language": "en-US,en;q=0.9",
             },
         }
-        if "storage_state" not in kwargs and os.path.isfile(
-            self._storage_state_path
-        ):
-            try:
-                with open(self._storage_state_path, "r", encoding="utf-8") as f:
-                    json.load(f)
-                options["storage_state"] = self._storage_state_path
-            except (json.JSONDecodeError, OSError):
-                pass
+        if "storage_state" not in kwargs:
+            async with self._state_lock:
+                if await asyncio.to_thread(
+                    _is_valid_json_file, self._storage_state_path
+                ):
+                    options["storage_state"] = self._storage_state_path
 
         options.update(kwargs)
         context = await self._raw_browser.new_context(**options)

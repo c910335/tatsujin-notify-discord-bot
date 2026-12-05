@@ -1,16 +1,37 @@
 """Slash commands cog for managing subscriptions."""
 
 import traceback
-from typing import Any
 
 import discord
 from discord import app_commands
 from discord.ext import commands
 
+import browser
 import config
 import data
 import scraper
 import utils
+
+MAX_MESSAGE_TEMPLATE_LEN = 1500
+
+
+def _validate_message_template(message: str) -> str | None:
+    """Validates a user-supplied notification message template.
+
+    Args:
+        message: The notification message template string.
+
+    Returns:
+        An error message string if invalid, or None if valid.
+    """
+    if "`" in message:
+        return "Error: Message template cannot contain backticks (`)."
+    if len(message) > MAX_MESSAGE_TEMPLATE_LEN:
+        return (
+            "Error: Message template cannot exceed "
+            f"{MAX_MESSAGE_TEMPLATE_LEN} characters."
+        )
+    return None
 
 
 def _format_subscription_notice(
@@ -32,11 +53,12 @@ def _format_subscription_notice(
         else ""
     )
     mention_desc = f" and will ping {sub['mention']}" if sub["mention"] else ""
-    return (
+    notice = (
         f"I will send notifications to <#{sub['channel_id']}> with the message"
         f" (`{sub['message']}`){mention_desc} when **{display_name}** "
         f"(@{sub['username']}{platform_desc}) posts."
     )
+    return notice[:1997] + "..." if len(notice) > 2000 else notice
 
 
 def _format_duplicate_notice(
@@ -91,6 +113,8 @@ def _format_sub_item(
 def _chunk_message_lines(lines: list[str], max_len: int = 1900) -> list[str]:
     """Chunks formatted lines to stay within Discord 2000-char message limits.
 
+    Truncates any individual line that exceeds max_len so no chunk overflows.
+
     Args:
         lines: List of message lines.
         max_len: Maximum character length per chunk.
@@ -101,7 +125,12 @@ def _chunk_message_lines(lines: list[str], max_len: int = 1900) -> list[str]:
     chunks: list[str] = []
     current_chunk: list[str] = []
     current_len = 0
-    for line in lines:
+    for raw_line in lines:
+        line = (
+            raw_line[: max_len - 3] + "..."
+            if len(raw_line) > max_len
+            else raw_line
+        )
         line_len = len(line) + 1
         if current_len + line_len > max_len and current_chunk:
             chunks.append("\n".join(current_chunk))
@@ -138,12 +167,14 @@ def _find_channel_sub(
 
 
 async def _fetch_test_user_post(
-    browser: Any, username: str, target_sub: data.SubscriptionDict
+    browser_inst: browser.Browser,
+    username: str,
+    target_sub: data.SubscriptionDict,
 ) -> data.PostDict | None:
     """Fetches the latest post for a test notification.
 
     Args:
-        browser: Active Playwright browser instance.
+        browser_inst: Active Playwright browser instance.
         username: Cleaned username.
         target_sub: Subscription dictionary for configuration.
 
@@ -152,7 +183,7 @@ async def _fetch_test_user_post(
     """
     actual_platform = target_sub.get("platform", data.Platform.THREADS)
     posts = await scraper.scrape_user_posts(
-        browser, username, platform=actual_platform
+        browser_inst, username, platform=actual_platform
     )
     if not posts:
         return None
@@ -164,7 +195,7 @@ async def _fetch_test_user_post(
         and len(latest_post.get("media_urls", [])) <= 1
     ):
         detailed = await scraper.scrape_post_by_id(
-            browser, latest_post["code"], platform=data.Platform.INSTAGRAM
+            browser_inst, latest_post["code"], platform=data.Platform.INSTAGRAM
         )
         if detailed and detailed.get("media_urls"):
             latest_post["media_urls"] = detailed["media_urls"]
@@ -189,6 +220,7 @@ async def _send_post_notification(
     """
     payload = utils.format_notification(sub, post, display_name)
     view = utils.get_media_gallery_view(sub, post, payload)
+    allowed_mentions = utils.build_allowed_mentions(sub.get("mention", ""))
 
     print(
         f"Trigger a test notification for {display_name} "
@@ -196,9 +228,13 @@ async def _send_post_notification(
         f"{interaction.channel_id}:{interaction.guild_id}"
     )
     if view is not None:
-        await interaction.followup.send(view=view, ephemeral=silent)
+        await interaction.followup.send(
+            view=view, ephemeral=silent, allowed_mentions=allowed_mentions
+        )
     else:
-        await interaction.followup.send(payload, ephemeral=silent)
+        await interaction.followup.send(
+            payload, ephemeral=silent, allowed_mentions=allowed_mentions
+        )
 
 
 async def _send_error_feedback(
@@ -207,7 +243,7 @@ async def _send_error_feedback(
     user_msg: str,
     silent: bool,
 ) -> None:
-    """Prints and responds with formatted exception traceback.
+    """Logs full traceback to server output and sends sanitized user feedback.
 
     Args:
         interaction: Discord interaction to reply to.
@@ -217,12 +253,16 @@ async def _send_error_feedback(
     """
     error_trace = traceback.format_exc()
     print(f"{log_msg}:\n{error_trace}")
+    feedback = (
+        f"**{user_msg}!**\n"
+        "An unexpected error occurred. Check the bot logs for details."
+    )
+    if len(feedback) > 2000:
+        feedback = feedback[:1997] + "..."
     await interaction.followup.send(
-        (
-            f"**{user_msg}!**\n"
-            f"Error details:\n```\n{error_trace[:1800]}\n```"
-        ),
+        feedback,
         ephemeral=silent,
+        allowed_mentions=discord.AllowedMentions.none(),
     )
 
 
@@ -248,6 +288,9 @@ class Commands(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         """Helper to autocomplete username choice from active subscriptions.
 
+        Returns canonical profile URLs as choice values so multi-platform
+        subscriptions with identical usernames remain unambiguous.
+
         Args:
             interaction: The Discord interaction object.
             current: The current text typed by the user.
@@ -269,12 +312,17 @@ class Commands(commands.Cog):
             label = f"{platform_tag}{display} (@{u})"
             if len(label) > 100:
                 label = label[:97] + "..."
+            value = (
+                f"https://www.instagram.com/{u}/"
+                if p == data.Platform.INSTAGRAM
+                else f"https://www.threads.com/@{u}"
+            )
             if (
                 current.lower() in u.lower()
                 or current.lower() in display.lower()
                 or current.lower() in p.lower()
             ):
-                choices.append(app_commands.Choice(name=label, value=u))
+                choices.append(app_commands.Choice(name=label, value=value))
         return choices[:25]
 
     async def autocomplete_message(
@@ -356,26 +404,23 @@ class Commands(commands.Cog):
             include_media: Whether to attach media galleries.
             platform: Social media platform ("threads" or "instagram").
         """
-        if "`" in message:
+        if template_err := _validate_message_template(message):
             await interaction.response.send_message(
-                "Error: Message template cannot contain backticks (`).",
-                ephemeral=True,
+                template_err, ephemeral=True
             )
             return
 
         detected_platform, clean_username = utils.parse_target_input(
             username, default_platform=platform
         )
+        platform = detected_platform or data.Platform.THREADS.value
+        if not utils.is_valid_username(clean_username, platform):
+            await interaction.response.send_message(
+                "Error: Invalid username or profile URL.",
+                ephemeral=True,
+            )
+            return
 
-        await utils.log_interaction(
-            interaction,
-            username=clean_username,
-            message=message,
-            mention=mention,
-            overwrite=overwrite,
-            include_media=include_media,
-            platform=detected_platform,
-        )
         mention_str = mention.mention if mention else ""
         success = self.db.add_subscription(
             username=clean_username,
@@ -385,14 +430,12 @@ class Commands(commands.Cog):
             mention=mention_str,
             overwrite=overwrite,
             include_media=include_media,
-            platform=detected_platform,
+            platform=platform,
         )
 
         if success:
             display_name = (
-                self.db.get_display_name(
-                    clean_username, platform=detected_platform
-                )
+                self.db.get_display_name(clean_username, platform=platform)
                 or clean_username
             )
             feedback = _format_subscription_notice(
@@ -403,15 +446,22 @@ class Commands(commands.Cog):
                     "message": message,
                     "mention": mention_str,
                     "include_media": include_media,
-                    "platform": detected_platform,
+                    "platform": platform,
                 },
                 display_name,
             )
         else:
-            feedback = _format_duplicate_notice(
-                clean_username, detected_platform
-            )
+            feedback = _format_duplicate_notice(clean_username, platform)
         await interaction.response.send_message(feedback, ephemeral=True)
+        await utils.log_interaction(
+            interaction,
+            username=clean_username,
+            message=message,
+            mention=mention,
+            overwrite=overwrite,
+            include_media=include_media,
+            platform=platform,
+        )
 
     @subscribe.autocomplete("username")
     async def subscribe_username_auto(
@@ -478,21 +528,17 @@ class Commands(commands.Cog):
             username: The username to unsubscribe from.
             platform: Optional platform filter.
         """
-        detected_platform = platform
-        if (
-            username.startswith(("http://", "https://"))
-            or "instagram.com" in username
-            or "threads." in username
-        ):
-            detected_platform, clean_username = utils.parse_target_input(
-                username, default_platform=platform or data.Platform.THREADS
-            )
-        else:
-            clean_username = username.lstrip("@").strip().lower()
-
-        await utils.log_interaction(
-            interaction, username=clean_username, platform=detected_platform
+        detected_platform, clean_username = utils.parse_target_input(
+            username, default_platform=platform
         )
+        clean_username = clean_username.lower()
+        if not utils.is_valid_username(clean_username, detected_platform):
+            await interaction.response.send_message(
+                "Error: Invalid username or profile URL.",
+                ephemeral=True,
+            )
+            return
+
         success = self.db.remove_subscription(
             clean_username,
             interaction.channel_id,
@@ -510,6 +556,9 @@ class Commands(commands.Cog):
                 "channel.",
                 ephemeral=True,
             )
+        await utils.log_interaction(
+            interaction, username=clean_username, platform=detected_platform
+        )
 
     @unsubscribe.autocomplete("username")
     async def unsubscribe_username_auto(
@@ -539,7 +588,6 @@ class Commands(commands.Cog):
         Args:
             interaction: The Discord interaction object.
         """
-        await utils.log_interaction(interaction)
         subs: list[data.SubscriptionDict] = self.db.list_subscriptions(
             interaction.channel_id
         )
@@ -548,16 +596,17 @@ class Commands(commands.Cog):
             await interaction.response.send_message(
                 "No active subscriptions in this channel.", ephemeral=True
             )
-            return
+        else:
+            lines = ["**Active Subscriptions for this Channel:**"]
+            for idx, sub in enumerate(subs):
+                lines.append(_format_sub_item(self.db, idx, sub))
 
-        lines = ["**Active Subscriptions for this Channel:**"]
-        for idx, sub in enumerate(subs):
-            lines.append(_format_sub_item(self.db, idx, sub))
+            chunks = _chunk_message_lines(lines)
+            await interaction.response.send_message(chunks[0], ephemeral=True)
+            for chunk in chunks[1:]:
+                await interaction.followup.send(chunk, ephemeral=True)
 
-        chunks = _chunk_message_lines(lines)
-        await interaction.response.send_message(chunks[0], ephemeral=True)
-        for chunk in chunks[1:]:
-            await interaction.followup.send(chunk, ephemeral=True)
+        await utils.log_interaction(interaction)
 
     @app_commands.command(
         name="test",
@@ -597,25 +646,24 @@ class Commands(commands.Cog):
             silent: Whether to send the test notification ephemerally.
             platform: Optional platform filter.
         """
-        if (
-            username.startswith(("http://", "https://"))
-            or "instagram.com" in username
-            or "threads." in username
-        ):
-            detected_platform, clean_username = utils.parse_target_input(
-                username, default_platform=platform or data.Platform.THREADS
+        detected_platform, clean_username = utils.parse_target_input(
+            username, default_platform=platform
+        )
+        clean_username = clean_username.lower()
+        if not utils.is_valid_username(clean_username, detected_platform):
+            await interaction.response.send_message(
+                "Error: Invalid username or profile URL.",
+                ephemeral=True,
             )
-        else:
-            detected_platform = platform
-            clean_username = username.lstrip("@").strip().lower()
+            return
 
+        await interaction.response.defer(ephemeral=silent)
         await utils.log_interaction(
             interaction,
             username=clean_username,
             silent=silent,
             platform=detected_platform,
         )
-        await interaction.response.defer(ephemeral=silent)
 
         target_sub = _find_channel_sub(
             self.db, clean_username, interaction.channel_id, detected_platform
@@ -738,46 +786,60 @@ class Commands(commands.Cog):
             silent: Whether to send the notification ephemerally.
             platform: Social platform ("threads" or "instagram").
         """
-        if "`" in message:
+        if template_err := _validate_message_template(message):
             await interaction.response.send_message(
-                "Error: Message template cannot contain backticks (`).",
+                template_err, ephemeral=True
+            )
+            return
+
+        detected_platform, post_id = utils.parse_target_input(
+            post_id, default_platform=platform
+        )
+        platform = detected_platform or data.Platform.THREADS.value
+        if not utils.is_valid_post_id(post_id):
+            await interaction.response.send_message(
+                "Error: Invalid post ID or URL.",
                 ephemeral=True,
             )
             return
 
-        detected_platform, clean_post_id = utils.parse_target_input(
-            post_id, default_platform=platform
-        )
-
+        await interaction.response.defer(ephemeral=silent)
         await utils.log_interaction(
             interaction,
-            post_id=clean_post_id,
+            post_id=post_id,
             message=message,
             mention=mention,
             include_media=include_media,
             silent=silent,
-            platform=detected_platform,
+            platform=platform,
         )
-        await interaction.response.defer(ephemeral=silent)
 
         try:
             post = await scraper.scrape_post_by_id(
-                self.bot.browser, clean_post_id, platform=detected_platform
+                self.bot.browser, post_id, platform=platform
             )
             if not post:
                 await interaction.followup.send(
-                    f"No post found with ID/code: {clean_post_id}",
+                    f"No post found with ID/code: {post_id}",
                     ephemeral=silent,
                 )
                 return
 
             username = post["username"]
-            display_name = post.get("display_name") or self.db.get_display_name(
-                username, platform=detected_platform
+            display_name = post.get("display_name") or (
+                self.db.get_display_name(username, platform=platform)
+                if username
+                else ""
             )
-            if display_name:
+            if (
+                username
+                and display_name
+                and self.db.get_subscriptions_for_user(
+                    username, platform=platform
+                )
+            ):
                 self.db.update_display_name(
-                    username, display_name, platform=detected_platform
+                    username, display_name, platform=platform
                 )
 
             sub: data.SubscriptionDict = {
@@ -787,23 +849,22 @@ class Commands(commands.Cog):
                 "message": message,
                 "mention": mention.mention if mention else "",
                 "include_media": include_media,
-                "platform": detected_platform,
+                "platform": platform,
             }
-            resolved_name = display_name or username
             await _send_post_notification(
-                interaction, sub, post, resolved_name, silent
+                interaction, sub, post, display_name or username, silent
             )
         except scraper.InstagramRateLimitError:
             await interaction.followup.send(
-                f"Failed to fetch post {clean_post_id}: Instagram "
+                f"Failed to fetch post {post_id}: Instagram "
                 "is currently rate-limiting access. Please try again later.",
                 ephemeral=silent,
             )
         except Exception:  # pylint: disable=broad-except
             await _send_error_feedback(
                 interaction,
-                f"Post command failed for {clean_post_id}",
-                f"Test Failed for post {clean_post_id}",
+                f"Post command failed for {post_id}",
+                f"Test Failed for post {post_id}",
                 silent,
             )
 

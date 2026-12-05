@@ -63,11 +63,16 @@ def extract_single_media_url(media_obj: dict[str, Any]) -> str | None:
     Returns:
         The first video or image URL found, or None.
     """
+    if not isinstance(media_obj, dict):
+        return None
     videos = media_obj.get("video_versions") or []
-    if videos:
+    if videos and isinstance(videos[0], dict):
         return videos[0].get("url")
-    img_versions = media_obj.get("image_versions2", {}).get("candidates", [])
-    if img_versions:
+    img_info = media_obj.get("image_versions2")
+    img_versions = (
+        img_info.get("candidates") or [] if isinstance(img_info, dict) else []
+    )
+    if img_versions and isinstance(img_versions[0], dict):
         return img_versions[0].get("url")
     return None
 
@@ -84,7 +89,7 @@ def extract_media(post_data: dict[str, Any]) -> list[str]:
     Returns:
         A list of media URLs found in the post.
     """
-    media_urls = []
+    media_urls: list[str] = []
     # 1. Carousel media
     carousel = post_data.get("carousel_media") or []
     for c in carousel:
@@ -100,10 +105,13 @@ def extract_media(post_data: dict[str, Any]) -> list[str]:
 
     # 3. Linked inline media (e.g. video attachments or shared reels)
     if not media_urls:
-        linked = post_data.get("text_post_app_info", {}).get(
-            "linked_inline_media"
+        text_info = post_data.get("text_post_app_info")
+        linked = (
+            text_info.get("linked_inline_media")
+            if isinstance(text_info, dict)
+            else None
         )
-        if linked:
+        if isinstance(linked, dict):
             url = extract_single_media_url(linked)
             if url:
                 media_urls.append(url)
@@ -120,14 +128,14 @@ def get_numerical_id(post: data.PostDict) -> int:
     Returns:
         The extracted numerical sequence ID as an integer, or 0 if not found.
     """
-    post_id = post.get("id") or ""
+    post_id = str(post.get("id") or "")
     parts = post_id.split("_")
     if parts and parts[0].isdigit():
         return int(parts[0])
     return 0
 
 
-async def safe_run(coro: Awaitable[Any]) -> Any:
+async def safe_run[T](coro: Awaitable[T]) -> T | None:
     """Executes an awaitable, suppressing and logging Playwright API errors.
 
     Args:
@@ -194,13 +202,17 @@ async def open_page(
                 yield None
             else:
                 yield page
-        finally:
-            try:
+                # Persist storage state only after a successful scrape
                 save_fn = getattr(browser_inst, "save_storage_state", None)
                 if save_fn is not None:
-                    res = save_fn(context)
-                    if inspect.isawaitable(res):
-                        await res
-            except Exception:  # pylint: disable=broad-except
-                pass
+                    try:
+                        res = save_fn(context)
+                        if inspect.isawaitable(res):
+                            await res
+                    except (async_api.Error, OSError) as e:
+                        print(
+                            "[Scraper Notice] Failed to save storage state: "
+                            f"{e}"
+                        )
+        finally:
             await safe_run(page.close())

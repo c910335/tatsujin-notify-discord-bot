@@ -1,6 +1,6 @@
 """Unit tests for the DataStore thread-safe JSON persistence storage layer."""
 
-# pylint: disable=protected-access,duplicate-code,consider-using-with
+# pylint: disable=protected-access,duplicate-code
 # pylint: disable=too-many-public-methods
 
 import json
@@ -17,13 +17,29 @@ class DataStoreTest(unittest.TestCase):
 
     def setUp(self) -> None:
         """Sets up custom testing file paths and initializes a fresh store."""
-        self.test_dir = self.enterContext(tempfile.TemporaryDirectory())
-        data.DataStore.DATA_FILE = os.path.join(self.test_dir, "test_data.json")
-        data.DataStore.SEEN_FILE = os.path.join(
-            self.test_dir, "test_seen_posts.json"
+        self.test_dir = self.enterContext(
+            tempfile.TemporaryDirectory()  # pylint: disable=consider-using-with
         )
-        data.DataStore.DISPLAY_NAMES_FILE = os.path.join(
-            self.test_dir, "test_display_names.json"
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "DATA_FILE",
+                os.path.join(self.test_dir, "test_data.json"),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "SEEN_FILE",
+                os.path.join(self.test_dir, "test_seen_posts.json"),
+            )
+        )
+        self.enterContext(
+            mock.patch.object(
+                data.DataStore,
+                "DISPLAY_NAMES_FILE",
+                os.path.join(self.test_dir, "test_display_names.json"),
+            )
         )
         self.store = data.DataStore()
 
@@ -114,9 +130,7 @@ class DataStoreTest(unittest.TestCase):
         self.assertEqual(self.store.get_display_name("c910335"), "c910335")
 
     def test_remove_subscription_cleans_all_platforms(self) -> None:
-        """Verifies removal cleans up caches across platforms when
-        platform=None.
-        """
+        """Verifies removal cleans up all platform caches when platform=None."""
         self.store.add_subscription(
             "c910335", 111, 222, "msg", "", False, platform="threads"
         )
@@ -357,6 +371,136 @@ class DataStoreTest(unittest.TestCase):
         updated = self.store.list_subscriptions(111)[0]
         self.assertEqual(updated["platform"], "instagram")
         self.assertEqual(updated["message"], "updated msg")
+
+    def test_load_validates_top_level_types_and_migrates_legacy_keys(
+        self,
+    ) -> None:
+        """Verifies load() validates JSON types and migrates bare keys."""
+        # Invalid top-level JSON types
+        with open(self.store.DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump({"not": "a list"}, f)
+        with open(self.store.SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(["not", "a", "dict"], f)
+        with open(self.store.DISPLAY_NAMES_FILE, "w", encoding="utf-8") as f:
+            json.dump(["not", "a", "dict"], f)
+        self.store.load()
+        self.assertEqual(self.store.subscriptions, [])
+        self.assertEqual(self.store.seen_posts, {})
+        self.assertEqual(self.store.display_names, {})
+
+        # Legacy bare keys & malformed items filtered cleanly
+        with open(self.store.DATA_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                [
+                    "bad_item",
+                    {
+                        "username": " NASA ",
+                        "channel_id": 1,
+                        "server_id": 2,
+                        "message": "m",
+                        "mention": "",
+                        "include_media": False,
+                        "platform": "Instagram",
+                    },
+                    {"channel_id": 2, "platform": "threads"},
+                    {
+                        "username": "null_plat",
+                        "channel_id": 3,
+                        "message": "hi",
+                        "platform": None,
+                    },
+                ],
+                f,
+            )
+        with open(self.store.SEEN_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "legacy_user": ["p1", "p1"],
+                    "bad_val": "not_a_list",
+                    "threads:legacy_user": ["p2"],
+                },
+                f,
+            )
+        with open(self.store.DISPLAY_NAMES_FILE, "w", encoding="utf-8") as f:
+            json.dump(
+                {
+                    "legacy_user": "Old Name",
+                    "threads:legacy_user": "New Name",
+                    "threads:keep_new": "Explicit Name",
+                    "keep_new": "Stale Bare Name",
+                    "legacy_only": "Only Legacy",
+                    "bad_val": 123,
+                },
+                f,
+            )
+        self.store.load()
+        self.assertEqual(len(self.store.subscriptions), 2)
+        self.assertEqual(self.store.subscriptions[0]["username"], "nasa")
+        self.assertEqual(self.store.subscriptions[0]["platform"], "instagram")
+        self.assertEqual(self.store.subscriptions[1]["username"], "null_plat")
+        self.assertEqual(self.store.subscriptions[1]["platform"], "threads")
+        self.assertEqual(
+            self.store.get_unique_targets(),
+            {("instagram", "nasa"), ("threads", "null_plat")},
+        )
+        self.assertEqual(
+            self.store.seen_posts["threads:legacy_user"], ["p1", "p2"]
+        )
+        self.assertEqual(
+            self.store.display_names["threads:legacy_user"], "New Name"
+        )
+        self.assertEqual(
+            self.store.display_names["threads:keep_new"], "Explicit Name"
+        )
+        self.assertEqual(
+            self.store.display_names["threads:legacy_only"], "Only Legacy"
+        )
+
+    def test_remove_preserves_caches_when_other_channel_subscribed(
+        self,
+    ) -> None:
+        """Verifies caches stay intact when another channel stays subscribed."""
+        self.store.add_subscription("c910335", 111, 222, "msg", "", False)
+        self.store.add_subscription("c910335", 333, 222, "msg", "", False)
+        self.store.init_user_seen_posts("c910335", ["p1"])
+        self.store.update_display_name("c910335", "達人")
+
+        self.assertTrue(self.store.remove_subscription("c910335", 111))
+        self.assertTrue(self.store.has_seen_posts_entry("c910335"))
+        self.assertEqual(self.store.get_display_name("c910335"), "達人")
+
+    def test_idempotent_cache_ops_and_seen_posts_cap(self) -> None:
+        """Verifies idempotent cache updates, safe writes, and max cap."""
+        # Idempotent init / mark / display name update
+        self.store.init_user_seen_posts("u1", ["p1"])
+        self.store.init_user_seen_posts("u1", ["p2"])  # no-op
+        self.assertFalse(self.store.is_post_seen("u1", "p2"))
+
+        self.store.mark_post_seen("u1", "p1")  # duplicate no-op
+        self.store.update_display_name("u1", "Name")
+        self.store.update_display_name("u1", "Name")  # identical no-op
+
+        # Bounding seen_posts to MAX_SEEN_POSTS_PER_TARGET
+        with mock.patch.object(data, "MAX_SEEN_POSTS_PER_TARGET", 2):
+            self.store.mark_post_seen("u1", "p2")
+            self.store.mark_post_seen("u1", "p3")
+        self.assertEqual(self.store.seen_posts["threads:u1"], ["p2", "p3"])
+
+        # Temp-file creation error before temp_path exists
+        with mock.patch(
+            "tempfile.NamedTemporaryFile", side_effect=OSError("No space")
+        ):
+            with self.assertRaises(OSError):
+                self.store._safe_write(self.store.DATA_FILE, [])
+
+        # Platform case normalization in get_subscriptions_for_user
+        self.store.add_subscription(
+            "nasa", 111, 222, "m", "", False, platform="instagram"
+        )
+        matched = self.store.get_subscriptions_for_user(
+            "nasa", platform="Instagram"
+        )
+        self.assertEqual(len(matched), 1)
 
 
 if __name__ == "__main__":
