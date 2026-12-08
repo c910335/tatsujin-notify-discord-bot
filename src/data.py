@@ -5,7 +5,7 @@ import json
 import os
 import tempfile
 import threading
-from typing import Any, TypedDict
+from typing import Any, NotRequired, TypedDict
 
 MAX_SEEN_POSTS_PER_TARGET = 1000
 
@@ -15,6 +15,38 @@ class Platform(enum.StrEnum):
 
     THREADS = "threads"
     INSTAGRAM = "instagram"
+    YOUTUBE = "youtube"
+
+
+class EventType(enum.StrEnum):
+    """Supported notification event types for YouTube subscriptions."""
+
+    LIVE = "live"
+    SCHEDULED = "scheduled"
+
+
+def normalize_event_type(
+    platform: str | Platform,
+    event_type: str | EventType | None = None,
+) -> str:
+    """Normalizes an event type for a given platform.
+
+    YouTube subscriptions default to EventType.LIVE and accept LIVE or
+    SCHEDULED. Single-event platforms (Threads, Instagram) return "".
+
+    Args:
+        platform: The social platform string or enum.
+        event_type: Optional event type string or enum.
+
+    Returns:
+        Normalized event type string ("live", "scheduled", or "").
+    """
+    if str(platform).strip().lower() != Platform.YOUTUBE:
+        return ""
+    cleaned = str(event_type or "").strip().lower()
+    if cleaned in {EventType.LIVE.value, EventType.SCHEDULED.value}:
+        return cleaned
+    return EventType.LIVE.value
 
 
 class SubscriptionDict(TypedDict):
@@ -27,6 +59,7 @@ class SubscriptionDict(TypedDict):
     mention: str
     include_media: bool
     platform: str
+    event_type: NotRequired[str]
 
 
 class PostDict(TypedDict):
@@ -116,6 +149,7 @@ def _validate_subscription_item(item: Any) -> SubscriptionDict | None:
         "mention": mention,
         "include_media": bool(item.get("include_media", False)),
         "platform": platform,
+        "event_type": normalize_event_type(platform, item.get("event_type")),
     }
 
 
@@ -126,12 +160,11 @@ def _normalize_cache_key(raw_key: str) -> str:
         raw_key: Raw dictionary key loaded from disk.
 
     Returns:
-        Normalized '{platform}:{username}' cache key.
+        Normalized cache key string.
     """
     cleaned = raw_key.strip().lower()
     if ":" in cleaned:
-        platform, username = cleaned.split(":", 1)
-        return f"{platform.strip()}:{username.strip()}"
+        return ":".join(part.strip() for part in cleaned.split(":"))
     return f"{Platform.THREADS.value}:{cleaned}"
 
 
@@ -280,7 +313,7 @@ class DataStore:
     def _get_cache_key(
         self, username: str, platform: str | Platform = Platform.THREADS
     ) -> str:
-        """Computes the internal cache key for seen posts and display names.
+        """Computes the internal cache key for display names.
 
         Args:
             username: The profile username.
@@ -291,6 +324,32 @@ class DataStore:
         """
         username_clean = username.strip().lower()
         platform_clean = str(platform).strip().lower()
+        return f"{platform_clean}:{username_clean}"
+
+    def _get_seen_cache_key(
+        self,
+        username: str,
+        platform: str | Platform = Platform.THREADS,
+        event_type: str | EventType | None = None,
+    ) -> str:
+        """Computes the internal cache key for seen posts.
+
+        Includes the normalized event type for multi-event platforms (YouTube)
+        so live and scheduled streams maintain independent baselines.
+
+        Args:
+            username: The profile username.
+            platform: The platform name.
+            event_type: Optional event type for YouTube targets.
+
+        Returns:
+            Normalized seen-posts cache key string.
+        """
+        username_clean = username.strip().lower()
+        platform_clean = str(platform).strip().lower()
+        norm_event = normalize_event_type(platform_clean, event_type)
+        if norm_event:
+            return f"{platform_clean}:{norm_event}:{username_clean}"
         return f"{platform_clean}:{username_clean}"
 
     # pylint: disable=too-many-arguments,too-many-positional-arguments
@@ -304,6 +363,7 @@ class DataStore:
         overwrite: bool,
         include_media: bool = False,
         platform: str | Platform = Platform.THREADS,
+        event_type: str | EventType | None = None,
     ) -> bool:
         """Adds or updates a channel subscription to a user.
 
@@ -315,7 +375,9 @@ class DataStore:
             mention: The mention role or user string.
             overwrite: Whether to overwrite existing subscription settings.
             include_media: Whether to include images/videos in notifications.
-            platform: Social platform (Platform.THREADS or Platform.INSTAGRAM).
+            platform: Social platform (Platform.THREADS, Platform.INSTAGRAM,
+                or Platform.YOUTUBE).
+            event_type: Optional YouTube event type ("live" or "scheduled").
 
         Returns:
             True if the subscription was successfully created or updated,
@@ -323,15 +385,17 @@ class DataStore:
         """
         username = username.strip().lower()
         platform_str = str(platform).strip().lower()
+        norm_event = normalize_event_type(platform_str, event_type)
 
         with self.lock:
-            # Check if already subscribed in this channel for this platform
+            # Check if already subscribed for this platform & event type
             existing = None
             for sub in self.subscriptions:
                 if (
                     sub["platform"] == platform_str
                     and sub["username"] == username
                     and sub["channel_id"] == channel_id
+                    and sub.get("event_type", "") == norm_event
                 ):
                     existing = sub
                     break
@@ -345,6 +409,7 @@ class DataStore:
                 existing["server_id"] = server_id
                 existing["include_media"] = include_media
                 existing["platform"] = platform_str
+                existing["event_type"] = norm_event
             else:
                 # Create new
                 self.subscriptions.append(
@@ -356,17 +421,61 @@ class DataStore:
                         "mention": mention,
                         "include_media": include_media,
                         "platform": platform_str,
+                        "event_type": norm_event,
                     }
                 )
 
             self.save_subscriptions()
             return True
 
+    def _prune_unused_metadata(
+        self, username: str, platforms: list[str]
+    ) -> None:
+        """Removes orphaned seen_posts and display_names cache entries.
+
+        Caller must hold self.lock.
+
+        Args:
+            username: Normalized lowercase username.
+            platforms: List of platform strings to inspect.
+        """
+        for plat in platforms:
+            event_types = (
+                [EventType.LIVE.value, EventType.SCHEDULED.value]
+                if plat == Platform.YOUTUBE
+                else [""]
+            )
+            for ev in event_types:
+                has_ev_sub = any(
+                    s["username"] == username
+                    and s["platform"] == plat
+                    and s.get("event_type", "") == ev
+                    for s in self.subscriptions
+                )
+                if not has_ev_sub:
+                    seen_key = self._get_seen_cache_key(
+                        username, plat, event_type=ev
+                    )
+                    if seen_key in self.seen_posts:
+                        del self.seen_posts[seen_key]
+                        self.save_seen_posts()
+
+            has_plat_sub = any(
+                s["username"] == username and s["platform"] == plat
+                for s in self.subscriptions
+            )
+            if not has_plat_sub:
+                name_key = self._get_cache_key(username, plat)
+                if name_key in self.display_names:
+                    del self.display_names[name_key]
+                    self.save_display_names()
+
     def remove_subscription(
         self,
         username: str,
         channel_id: int,
         platform: str | None = None,
+        event_type: str | EventType | None = None,
     ) -> bool:
         """Removes a channel subscription to a user.
 
@@ -375,6 +484,8 @@ class DataStore:
             channel_id: The Discord channel ID.
             platform: Optional platform filter. If None, removes matching
                 subscription regardless of platform.
+            event_type: Optional event type filter ("live" or "scheduled").
+                If None, removes matching subscriptions for all event types.
 
         Returns:
             True if the subscription was successfully removed, False otherwise.
@@ -382,6 +493,9 @@ class DataStore:
         username = username.strip().lower()
         platform_clean = (
             str(platform).strip().lower() if platform is not None else None
+        )
+        event_clean = (
+            str(event_type).strip().lower() if event_type is not None else None
         )
 
         with self.lock:
@@ -396,33 +510,21 @@ class DataStore:
                         platform_clean is None
                         or sub["platform"] == platform_clean
                     )
+                    and (
+                        event_clean is None
+                        or sub.get("event_type", "") == event_clean
+                    )
                 )
             ]
 
             if len(self.subscriptions) < original_len:
                 self.save_subscriptions()
-
-                # Clean up metadata if no channels subscribe to this target
                 platforms_to_check = (
-                    [Platform.THREADS.value, Platform.INSTAGRAM.value]
+                    [p.value for p in Platform]
                     if platform_clean is None
                     else [platform_clean]
                 )
-                for p in platforms_to_check:
-                    remaining = [
-                        s
-                        for s in self.subscriptions
-                        if s["username"] == username and s["platform"] == p
-                    ]
-                    if not remaining:
-                        key = self._get_cache_key(username, p)
-                        if key in self.seen_posts:
-                            del self.seen_posts[key]
-                            self.save_seen_posts()
-                        if key in self.display_names:
-                            del self.display_names[key]
-                            self.save_display_names()
-
+                self._prune_unused_metadata(username, platforms_to_check)
                 return True
             return False
 
@@ -463,13 +565,17 @@ class DataStore:
             return {sub["username"] for sub in self.subscriptions}
 
     def get_subscriptions_for_user(
-        self, username: str, platform: str | None = None
+        self,
+        username: str,
+        platform: str | None = None,
+        event_type: str | EventType | None = None,
     ) -> list[SubscriptionDict]:
         """Gets all subscription objects targeting a specific user.
 
         Args:
             username: The profile username.
             platform: Optional platform filter.
+            event_type: Optional event type filter ("live" or "scheduled").
 
         Returns:
             A list of matching subscription dictionaries (shallow copies).
@@ -477,6 +583,9 @@ class DataStore:
         username_clean = username.strip().lower()
         platform_clean = (
             str(platform).strip().lower() if platform is not None else None
+        )
+        event_clean = (
+            str(event_type).strip().lower() if event_type is not None else None
         )
         with self.lock:
             return [
@@ -486,23 +595,33 @@ class DataStore:
                 and (
                     platform_clean is None or sub["platform"] == platform_clean
                 )
+                and (
+                    event_clean is None
+                    or sub.get("event_type", "") == event_clean
+                )
             ]
 
     # Seen posts helpers
     def has_seen_posts_entry(
-        self, username: str, platform: str | Platform = Platform.THREADS
+        self,
+        username: str,
+        platform: str | Platform = Platform.THREADS,
+        event_type: str | EventType | None = None,
     ) -> bool:
         """Checks if a target user has an entry in seen posts cache.
 
         Args:
             username: The profile username.
-            platform: The platform ("threads" or "instagram").
+            platform: The platform ("threads", "instagram", or "youtube").
+            event_type: Optional event type for YouTube targets.
 
         Returns:
             True if the target has an initialized seen posts list, False
             otherwise.
         """
-        key = self._get_cache_key(username, platform)
+        key = self._get_seen_cache_key(
+            username, platform, event_type=event_type
+        )
         with self.lock:
             return key in self.seen_posts
 
@@ -511,18 +630,22 @@ class DataStore:
         username: str,
         post_id: str,
         platform: str | Platform = Platform.THREADS,
+        event_type: str | EventType | None = None,
     ) -> bool:
         """Checks if a post ID has already been recorded in seen posts cache.
 
         Args:
             username: The profile username.
             post_id: The post ID to check.
-            platform: The platform ("threads" or "instagram").
+            platform: The platform ("threads", "instagram", or "youtube").
+            event_type: Optional event type for YouTube targets.
 
         Returns:
             True if the post has been processed, False otherwise.
         """
-        key = self._get_cache_key(username, platform)
+        key = self._get_seen_cache_key(
+            username, platform, event_type=event_type
+        )
         with self.lock:
             return post_id in self.seen_posts.get(key, [])
 
@@ -531,6 +654,7 @@ class DataStore:
         username: str,
         post_id: str,
         platform: str | Platform = Platform.THREADS,
+        event_type: str | EventType | None = None,
     ) -> None:
         """Marks a post ID as processed/seen in the cache.
 
@@ -540,10 +664,13 @@ class DataStore:
         Args:
             username: The profile username.
             post_id: The post ID.
-            platform: The platform ("threads" or "instagram").
+            platform: The platform ("threads", "instagram", or "youtube").
+            event_type: Optional event type for YouTube targets.
         """
         with self.lock:
-            key = self._get_cache_key(username, platform)
+            key = self._get_seen_cache_key(
+                username, platform, event_type=event_type
+            )
             if key not in self.seen_posts:
                 self.seen_posts[key] = []
             if post_id not in self.seen_posts[key]:
@@ -559,16 +686,20 @@ class DataStore:
         username: str,
         post_ids: list[str],
         platform: str | Platform = Platform.THREADS,
+        event_type: str | EventType | None = None,
     ) -> None:
         """Initializes the seen posts cache for a newly added target.
 
         Args:
             username: The profile username.
             post_ids: The list of pre-existing post IDs.
-            platform: The platform ("threads" or "instagram").
+            platform: The platform ("threads", "instagram", or "youtube").
+            event_type: Optional event type for YouTube targets.
         """
         with self.lock:
-            key = self._get_cache_key(username, platform)
+            key = self._get_seen_cache_key(
+                username, platform, event_type=event_type
+            )
             if key not in self.seen_posts:
                 self.seen_posts[key] = list(post_ids)[
                     -MAX_SEEN_POSTS_PER_TARGET:
@@ -587,7 +718,7 @@ class DataStore:
         Args:
             username: The profile username.
             display_name: The display name text.
-            platform: The platform ("threads" or "instagram").
+            platform: The platform ("threads", "instagram", or "youtube").
         """
         with self.lock:
             key = self._get_cache_key(username, platform)
@@ -602,7 +733,7 @@ class DataStore:
 
         Args:
             username: The profile username.
-            platform: The platform ("threads" or "instagram").
+            platform: The platform ("threads", "instagram", or "youtube").
 
         Returns:
             The cached display name, or the username on cache miss.

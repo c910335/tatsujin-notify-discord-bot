@@ -13,6 +13,15 @@ import scraper
 import utils
 
 MAX_MESSAGE_TEMPLATE_LEN = 1500
+PLATFORM_CHOICES = [
+    app_commands.Choice(name="Threads", value=data.Platform.THREADS),
+    app_commands.Choice(name="Instagram", value=data.Platform.INSTAGRAM),
+    app_commands.Choice(name="YouTube", value=data.Platform.YOUTUBE),
+]
+EVENT_TYPE_CHOICES = [
+    app_commands.Choice(name="Live", value=data.EventType.LIVE),
+    app_commands.Choice(name="Scheduled", value=data.EventType.SCHEDULED),
+]
 
 
 def _validate_message_template(message: str) -> str | None:
@@ -48,15 +57,23 @@ def _format_subscription_notice(
         The message string to reply with.
     """
     platform_desc = (
-        f" on {sub['platform'].capitalize()}"
-        if sub["platform"] == data.Platform.INSTAGRAM
+        f" on {utils.format_platform_name(sub['platform'])}"
+        if sub["platform"] != data.Platform.THREADS
         else ""
     )
+    if sub["platform"] == data.Platform.YOUTUBE:
+        action_desc = (
+            "schedules a stream"
+            if sub.get("event_type") == data.EventType.SCHEDULED
+            else "goes live"
+        )
+    else:
+        action_desc = "posts"
     mention_desc = f" and will ping {sub['mention']}" if sub["mention"] else ""
     notice = (
         f"I will send notifications to <#{sub['channel_id']}> with the message"
         f" (`{sub['message']}`){mention_desc} when **{display_name}** "
-        f"(@{sub['username']}{platform_desc}) posts."
+        f"(@{sub['username']}{platform_desc}) {action_desc}."
     )
     return notice[:1997] + "..." if len(notice) > 2000 else notice
 
@@ -64,19 +81,23 @@ def _format_subscription_notice(
 def _format_duplicate_notice(
     username: str,
     platform: str,
+    event_type: str = "",
 ) -> str:
     """Formats notice when subscription already exists in channel.
 
     Args:
         username: Cleaned social media username.
         platform: Social platform string.
+        event_type: Optional normalized event type for YouTube.
 
     Returns:
         The message string to reply with.
     """
+    ev_label = utils.format_event_type_name(event_type)
+    ev_suffix = f" ({ev_label})" if ev_label else ""
     platform_desc = (
-        f" on {platform.capitalize()}"
-        if platform == data.Platform.INSTAGRAM
+        f" on {utils.format_platform_name(platform)}{ev_suffix}"
+        if platform != data.Platform.THREADS
         else ""
     )
     return (
@@ -102,7 +123,10 @@ def _format_sub_item(
     display_name = db.get_display_name(sub["username"], platform=sub_platform)
     mention_desc = f" — pings {sub['mention']}" if sub["mention"] else ""
     media_desc = " (no media)" if not sub.get("include_media", False) else ""
-    platform_badge = f"[{sub_platform.capitalize()}] "
+    plat_label = utils.format_platform_name(sub_platform)
+    ev_label = utils.format_event_type_name(sub.get("event_type"))
+    badge_text = f"{plat_label} · {ev_label}" if ev_label else plat_label
+    platform_badge = f"[{badge_text}] "
     label = (
         f"{idx + 1}. **{platform_badge}{display_name}** "
         f"(@{sub['username']}){mention_desc}{media_desc}:"
@@ -149,6 +173,7 @@ def _find_channel_sub(
     username: str,
     channel_id: int | None,
     platform: str | None,
+    event_type: str | None = None,
 ) -> data.SubscriptionDict | None:
     """Finds a matching subscription for a user in a specific channel.
 
@@ -157,11 +182,14 @@ def _find_channel_sub(
         username: The cleaned username.
         channel_id: The Discord channel ID.
         platform: Optional platform filter.
+        event_type: Optional event type filter for YouTube.
 
     Returns:
         SubscriptionDict if found, None otherwise.
     """
-    subs = db.get_subscriptions_for_user(username, platform=platform)
+    subs = db.get_subscriptions_for_user(
+        username, platform=platform, event_type=event_type
+    )
     channel_subs = [s for s in subs if s["channel_id"] == channel_id]
     return channel_subs[0] if channel_subs else None
 
@@ -171,7 +199,7 @@ async def _fetch_test_user_post(
     username: str,
     target_sub: data.SubscriptionDict,
 ) -> data.PostDict | None:
-    """Fetches the latest post for a test notification.
+    """Fetches the latest post or YouTube stream for a test notification.
 
     Args:
         browser_inst: Active Playwright browser instance.
@@ -182,6 +210,10 @@ async def _fetch_test_user_post(
         PostDict if found, None otherwise.
     """
     actual_platform = target_sub.get("platform", data.Platform.THREADS)
+    if actual_platform == data.Platform.YOUTUBE:
+        event_type = target_sub.get("event_type", data.EventType.LIVE.value)
+        return await scraper.scrape_youtube_test_stream(username, event_type)
+
     posts = await scraper.scrape_user_posts(
         browser_inst, username, platform=actual_platform
     )
@@ -266,6 +298,44 @@ async def _send_error_feedback(
     )
 
 
+def _group_channel_targets(
+    subs: list[data.SubscriptionDict],
+) -> dict[tuple[str, str], list[str]]:
+    """Groups subscriptions by (platform, username), collecting event labels.
+
+    Args:
+        subs: List of SubscriptionDict entries for a channel.
+
+    Returns:
+        Mapping of (platform, username) to deduplicated event display labels.
+    """
+    grouped: dict[tuple[str, str], list[str]] = {}
+    for sub in subs:
+        key = (sub.get("platform", data.Platform.THREADS), sub["username"])
+        events = grouped.setdefault(key, [])
+        ev_label = utils.format_event_type_name(sub.get("event_type"))
+        if ev_label and ev_label not in events:
+            events.append(ev_label)
+    return grouped
+
+
+def _build_profile_url(platform: str, username: str) -> str:
+    """Builds the canonical profile URL used as an autocomplete choice value.
+
+    Args:
+        platform: Normalized platform string.
+        username: Cleaned lowercase username or handle.
+
+    Returns:
+        Canonical HTTPS profile URL.
+    """
+    if platform == data.Platform.INSTAGRAM:
+        return f"https://www.instagram.com/{username}/"
+    if platform == data.Platform.YOUTUBE:
+        return f"https://www.youtube.com/@{username}"
+    return f"https://www.threads.com/@{username}"
+
+
 class Commands(commands.Cog):
     """Cog grouping all subscription configuration slash commands."""
 
@@ -288,8 +358,8 @@ class Commands(commands.Cog):
     ) -> list[app_commands.Choice[str]]:
         """Helper to autocomplete username choice from active subscriptions.
 
-        Returns canonical profile URLs as choice values so multi-platform
-        subscriptions with identical usernames remain unambiguous.
+        Deduplicates multi-event YouTube targets by (platform, username) so
+        choice values remain unique and unambiguous.
 
         Args:
             interaction: The Discord interaction object.
@@ -298,31 +368,31 @@ class Commands(commands.Cog):
         Returns:
             A list of up to 25 autocompleted username choices.
         """
-        subs: list[data.SubscriptionDict] = self.db.list_subscriptions(
-            interaction.channel_id
+        grouped = _group_channel_targets(
+            self.db.list_subscriptions(interaction.channel_id)
         )
         choices = []
-        for sub in subs:
-            u = sub["username"]
-            p = sub.get("platform", data.Platform.THREADS)
-            display = self.db.get_display_name(u, platform=p)
-            platform_tag = (
-                f"[{p.capitalize()}] " if p == data.Platform.INSTAGRAM else ""
-            )
-            label = f"{platform_tag}{display} (@{u})"
+        needle = current.lower()
+        for (plat, user), events in grouped.items():
+            display = self.db.get_display_name(user, platform=plat)
+            ev_summary = ", ".join(events)
+            plat_label = utils.format_platform_name(plat)
+            tag = f"{plat_label} · {ev_summary}" if ev_summary else plat_label
+            prefix = f"[{tag}] " if plat != data.Platform.THREADS else ""
+            label = f"{prefix}{display} (@{user})"
             if len(label) > 100:
                 label = label[:97] + "..."
-            value = (
-                f"https://www.instagram.com/{u}/"
-                if p == data.Platform.INSTAGRAM
-                else f"https://www.threads.com/@{u}"
-            )
             if (
-                current.lower() in u.lower()
-                or current.lower() in display.lower()
-                or current.lower() in p.lower()
+                needle in user.lower()
+                or needle in display.lower()
+                or needle in plat.lower()
+                or needle in ev_summary.lower()
             ):
-                choices.append(app_commands.Choice(name=label, value=value))
+                choices.append(
+                    app_commands.Choice(
+                        name=label, value=_build_profile_url(plat, user)
+                    )
+                )
         return choices[:25]
 
     async def autocomplete_message(
@@ -345,42 +415,41 @@ class Commands(commands.Cog):
 
     @app_commands.command(
         name="subscribe",
-        description="Subscribe to a Threads or Instagram profile.",
+        description="Subscribe to a Threads, Instagram, or YouTube channel.",
     )
     @app_commands.allowed_installs(guilds=True, users=True)
     @app_commands.allowed_contexts(guilds=True, dms=True, private_channels=True)
     @app_commands.default_permissions()
     @app_commands.describe(
         username=(
-            "The profile username or URL "
-            "(e.g. threads.net/@c910335 or instagram.com/snackssion.ig)"
+            "Username or URL "
+            "(threads.net/@user, instagram.com/user, youtube.com/@handle)"
         ),
         message=(
-            "Message template (supports {name}, {text}, "
-            "{preview_text}, {quoted_text}, "
-            "{quoted_preview_text}, {url}, {mention})"
+            "Template: {name}, {text}, {preview_text}, {quoted_text}, "
+            "{url}, {mention}, {scheduled_time}"
         ),
-        mention="The role or user to notify when a new post is found",
+        mention="The role or user to notify when a new post/stream is found",
         overwrite=(
             "Overwrite the existing subscription if one already exists "
             "(default: False)"
         ),
         include_media=(
-            "Whether to include post images/videos in notifications (default:"
-            " False)"
+            "Whether to include post media or YouTube thumbnail in "
+            "notifications (default: False)"
         ),
         platform=(
-            "The platform to subscribe to: Threads or Instagram "
+            "The platform to subscribe to: Threads, Instagram, or YouTube "
             "(default: Threads)"
+        ),
+        event_type=(
+            "YouTube event type: Live or Scheduled "
+            "(default: Live; YouTube only)"
         ),
     )
     @app_commands.choices(
-        platform=[
-            app_commands.Choice(name="Threads", value=data.Platform.THREADS),
-            app_commands.Choice(
-                name="Instagram", value=data.Platform.INSTAGRAM
-            ),
-        ]
+        platform=PLATFORM_CHOICES,
+        event_type=EVENT_TYPE_CHOICES,
     )
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     async def subscribe(
@@ -392,6 +461,7 @@ class Commands(commands.Cog):
         overwrite: bool = False,
         include_media: bool = False,
         platform: str = data.Platform.THREADS,
+        event_type: str | None = None,
     ) -> None:
         """Subscribes the current channel to a user's new posts.
 
@@ -402,7 +472,9 @@ class Commands(commands.Cog):
             mention: Optional user or role to ping on new post.
             overwrite: Whether to overwrite existing subscription.
             include_media: Whether to attach media galleries.
-            platform: Social media platform ("threads" or "instagram").
+            platform: Social media platform ("threads", "instagram", or
+                "youtube").
+            event_type: Optional YouTube event type ("live" or "scheduled").
         """
         if template_err := _validate_message_template(message):
             await interaction.response.send_message(
@@ -421,37 +493,37 @@ class Commands(commands.Cog):
             )
             return
 
-        mention_str = mention.mention if mention else ""
-        success = self.db.add_subscription(
+        norm_event = data.normalize_event_type(platform, event_type)
+        sub_entry: data.SubscriptionDict = {
+            "username": clean_username,
+            "channel_id": interaction.channel_id,
+            "server_id": interaction.guild_id,
+            "message": message,
+            "mention": mention.mention if mention else "",
+            "include_media": include_media,
+            "platform": platform,
+            "event_type": norm_event,
+        }
+        if self.db.add_subscription(
             username=clean_username,
             channel_id=interaction.channel_id,
             server_id=interaction.guild_id,
             message=message,
-            mention=mention_str,
+            mention=sub_entry["mention"],
             overwrite=overwrite,
             include_media=include_media,
             platform=platform,
-        )
-
-        if success:
-            display_name = (
-                self.db.get_display_name(clean_username, platform=platform)
-                or clean_username
-            )
+            event_type=norm_event,
+        ):
             feedback = _format_subscription_notice(
-                {
-                    "username": clean_username,
-                    "channel_id": interaction.channel_id,
-                    "server_id": interaction.guild_id,
-                    "message": message,
-                    "mention": mention_str,
-                    "include_media": include_media,
-                    "platform": platform,
-                },
-                display_name,
+                sub_entry,
+                self.db.get_display_name(clean_username, platform=platform)
+                or clean_username,
             )
         else:
-            feedback = _format_duplicate_notice(clean_username, platform)
+            feedback = _format_duplicate_notice(
+                clean_username, platform, event_type=norm_event
+            )
         await interaction.response.send_message(feedback, ephemeral=True)
         await utils.log_interaction(
             interaction,
@@ -461,6 +533,7 @@ class Commands(commands.Cog):
             overwrite=overwrite,
             include_media=include_media,
             platform=platform,
+            event_type=norm_event or None,
         )
 
     @subscribe.autocomplete("username")
@@ -502,24 +575,22 @@ class Commands(commands.Cog):
     @app_commands.default_permissions()
     @app_commands.describe(
         username=(
-            "The username or profile URL "
-            "(e.g. threads.net/@c910335 or instagram.com/snackssion.ig)"
+            "Username or URL "
+            "(threads.net/@user, instagram.com/user, youtube.com/@handle)"
         ),
-        platform="Platform filter: Threads or Instagram (optional)",
+        platform="Platform filter: Threads, Instagram, or YouTube (optional)",
+        event_type="YouTube event type filter: Live or Scheduled (optional)",
     )
     @app_commands.choices(
-        platform=[
-            app_commands.Choice(name="Threads", value=data.Platform.THREADS),
-            app_commands.Choice(
-                name="Instagram", value=data.Platform.INSTAGRAM
-            ),
-        ]
+        platform=PLATFORM_CHOICES,
+        event_type=EVENT_TYPE_CHOICES,
     )
     async def unsubscribe(
         self,
         interaction: discord.Interaction,
         username: str,
         platform: str | None = None,
+        event_type: str | None = None,
     ) -> None:
         """Unsubscribes the current channel from a user's posts.
 
@@ -527,6 +598,7 @@ class Commands(commands.Cog):
             interaction: The Discord interaction object.
             username: The username to unsubscribe from.
             platform: Optional platform filter.
+            event_type: Optional YouTube event type filter.
         """
         detected_platform, clean_username = utils.parse_target_input(
             username, default_platform=platform
@@ -543,6 +615,7 @@ class Commands(commands.Cog):
             clean_username,
             interaction.channel_id,
             platform=detected_platform,
+            event_type=event_type,
         )
 
         if success:
@@ -557,7 +630,10 @@ class Commands(commands.Cog):
                 ephemeral=True,
             )
         await utils.log_interaction(
-            interaction, username=clean_username, platform=detected_platform
+            interaction,
+            username=clean_username,
+            platform=detected_platform,
+            event_type=event_type,
         )
 
     @unsubscribe.autocomplete("username")
@@ -617,19 +693,16 @@ class Commands(commands.Cog):
     @app_commands.default_permissions()
     @app_commands.describe(
         username=(
-            "The username or profile URL "
-            "(e.g. threads.net/@c910335 or instagram.com/snackssion.ig)"
+            "Username or URL "
+            "(threads.net/@user, instagram.com/user, youtube.com/@handle)"
         ),
         silent="If true, the test notification will be visible only to you",
-        platform="Platform to test: Threads or Instagram (optional)",
+        platform="Platform to test: Threads, Instagram, or YouTube (optional)",
+        event_type="YouTube event type to test: Live or Scheduled (optional)",
     )
     @app_commands.choices(
-        platform=[
-            app_commands.Choice(name="Threads", value=data.Platform.THREADS),
-            app_commands.Choice(
-                name="Instagram", value=data.Platform.INSTAGRAM
-            ),
-        ]
+        platform=PLATFORM_CHOICES,
+        event_type=EVENT_TYPE_CHOICES,
     )
     async def test_notify(
         self,
@@ -637,6 +710,7 @@ class Commands(commands.Cog):
         username: str,
         silent: bool,
         platform: str | None = None,
+        event_type: str | None = None,
     ) -> None:
         """Scrapes and outputs a test message using active templates.
 
@@ -645,6 +719,7 @@ class Commands(commands.Cog):
             username: The username to test.
             silent: Whether to send the test notification ephemerally.
             platform: Optional platform filter.
+            event_type: Optional YouTube event type filter.
         """
         detected_platform, clean_username = utils.parse_target_input(
             username, default_platform=platform
@@ -663,10 +738,15 @@ class Commands(commands.Cog):
             username=clean_username,
             silent=silent,
             platform=detected_platform,
+            event_type=event_type,
         )
 
         target_sub = _find_channel_sub(
-            self.db, clean_username, interaction.channel_id, detected_platform
+            self.db,
+            clean_username,
+            interaction.channel_id,
+            detected_platform,
+            event_type=event_type,
         )
         if not target_sub:
             await interaction.followup.send(
@@ -679,17 +759,21 @@ class Commands(commands.Cog):
             post = await _fetch_test_user_post(
                 self.bot.browser, clean_username, target_sub
             )
+            actual_platform = target_sub.get("platform", data.Platform.THREADS)
             if not post:
-                await interaction.followup.send(
-                    (
+                if actual_platform == data.Platform.YOUTUBE:
+                    empty_msg = f"No streams found for @{clean_username}."
+                else:
+                    empty_msg = (
                         f"No posts found for @{clean_username} or profile was"
                         " not accessible."
-                    ),
+                    )
+                await interaction.followup.send(
+                    empty_msg,
                     ephemeral=silent,
                 )
                 return
 
-            actual_platform = target_sub.get("platform", data.Platform.THREADS)
             display_name = post.get("display_name") or self.db.get_display_name(
                 clean_username, platform=actual_platform
             )
@@ -732,7 +816,8 @@ class Commands(commands.Cog):
     @app_commands.command(
         name="post",
         description=(
-            "Send a one-time test notification for a Threads or Instagram post."
+            "Send a one-time test notification for a Threads, Instagram, "
+            "or YouTube item."
         ),
     )
     @app_commands.allowed_installs(guilds=True, users=True)
@@ -740,30 +825,22 @@ class Commands(commands.Cog):
     @app_commands.default_permissions()
     @app_commands.describe(
         post_id=(
-            "The post ID, code, or URL "
-            "(e.g. DH_eOgcSUww or instagram.com/p/C_ACjgVvIX4)"
+            "Post/video ID or URL "
+            "(DH_eOgcSUww, instagram.com/p/..., youtu.be/...)"
         ),
         message=(
-            "Message template (supports {name}, {text}, "
-            "{preview_text}, {quoted_text}, "
-            "{quoted_preview_text}, {url}, {mention})"
+            "Template: {name}, {text}, {preview_text}, {quoted_text}, "
+            "{url}, {mention}, {scheduled_time}"
         ),
         mention="The role or user to notify",
         include_media=(
-            "Whether to include post images/videos in notifications (default:"
-            " False)"
+            "Whether to include post media or YouTube thumbnail in "
+            "notifications (default: False)"
         ),
         silent="Whether to send the notification silently (default: False)",
-        platform="Platform: Threads or Instagram (default: Threads)",
+        platform="Platform: Threads, Instagram, or YouTube (default: Threads)",
     )
-    @app_commands.choices(
-        platform=[
-            app_commands.Choice(name="Threads", value=data.Platform.THREADS),
-            app_commands.Choice(
-                name="Instagram", value=data.Platform.INSTAGRAM
-            ),
-        ]
-    )
+    @app_commands.choices(platform=PLATFORM_CHOICES)
     # pylint: disable=too-many-arguments,too-many-positional-arguments
     async def test_post(
         self,
@@ -784,7 +861,7 @@ class Commands(commands.Cog):
             mention: Optional user or role to ping.
             include_media: Whether to attach media galleries.
             silent: Whether to send the notification ephemerally.
-            platform: Social platform ("threads" or "instagram").
+            platform: Social platform ("threads", "instagram", or "youtube").
         """
         if template_err := _validate_message_template(message):
             await interaction.response.send_message(

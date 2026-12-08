@@ -61,7 +61,7 @@ class Monitor(commands.Cog):
             except Exception:  # pylint: disable=broad-except
                 error_trace = traceback.format_exc()
                 print(f"Error checking updates for @{username}:\n{error_trace}")
-                plat_name = platform.capitalize()
+                plat_name = utils.format_platform_name(platform)
                 err_label = (
                     f"Error scraping @{username}:\n"
                     if platform == data.Platform.THREADS
@@ -207,6 +207,135 @@ class Monitor(commands.Cog):
         self.db.mark_post_seen(username, post["id"], platform=platform)
         return True
 
+    async def _process_youtube_event(
+        self,
+        username: str,
+        event_type: str,
+        items: list[data.PostDict],
+        display_name: str,
+    ) -> None:
+        """Seeds or notifies a single YouTube event stream (live/scheduled).
+
+        Args:
+            username: The normalized YouTube channel handle.
+            event_type: YouTube event type ('live' or 'scheduled').
+            items: Candidate stream PostDict entries from /streams.
+            display_name: Resolved channel display name.
+        """
+        if not self.db.get_subscriptions_for_user(
+            username, platform=data.Platform.YOUTUBE, event_type=event_type
+        ):
+            return
+
+        if not self.db.has_seen_posts_entry(
+            username, platform=data.Platform.YOUTUBE, event_type=event_type
+        ):
+            print(
+                f"Initializing seen posts cache for YouTube @{username} "
+                f"({event_type}) with {len(items)} existing items."
+            )
+            self.db.init_user_seen_posts(
+                username,
+                [p["id"] for p in items],
+                platform=data.Platform.YOUTUBE,
+                event_type=event_type,
+            )
+            return
+
+        new_items = [
+            p
+            for p in reversed(items)
+            if not self.db.is_post_seen(
+                username,
+                p["id"],
+                platform=data.Platform.YOUTUBE,
+                event_type=event_type,
+            )
+        ]
+        for post in new_items:
+            if not self.db.get_subscriptions_for_user(
+                username, platform=data.Platform.YOUTUBE, event_type=event_type
+            ):
+                return
+            post_to_send = post
+            if event_type == data.EventType.SCHEDULED:
+                verified = await scraper.scrape_youtube_upcoming_post_by_id(
+                    post["code"]
+                )
+                if verified is None:
+                    if self.db.get_subscriptions_for_user(
+                        username,
+                        platform=data.Platform.YOUTUBE,
+                        event_type=event_type,
+                    ):
+                        self.db.mark_post_seen(
+                            username,
+                            post["id"],
+                            platform=data.Platform.YOUTUBE,
+                            event_type=event_type,
+                        )
+                    continue
+                post_to_send = {
+                    **post,
+                    "text": verified["text"] or post["text"],
+                    "timestamp": verified["timestamp"],
+                    "display_name": verified["display_name"] or display_name,
+                    "media_urls": verified["media_urls"] or post["media_urls"],
+                }
+            if not self.db.get_subscriptions_for_user(
+                username, platform=data.Platform.YOUTUBE, event_type=event_type
+            ):
+                return
+            await self._send_alerts(
+                username,
+                post_to_send,
+                post_to_send["display_name"] or display_name,
+                platform=data.Platform.YOUTUBE,
+                event_type=event_type,
+            )
+            if not self.db.get_subscriptions_for_user(
+                username, platform=data.Platform.YOUTUBE, event_type=event_type
+            ):
+                return
+            self.db.mark_post_seen(
+                username,
+                post["id"],
+                platform=data.Platform.YOUTUBE,
+                event_type=event_type,
+            )
+
+    async def _check_youtube_profile(self, username: str) -> None:
+        """Checks a YouTube channel once for both live and scheduled streams.
+
+        Args:
+            username: Normalized YouTube channel handle.
+        """
+        print(f"Checking updates for YouTube profile: @{username}")
+        streams = await scraper.scrape_youtube_streams(username)
+        live_items = streams[data.EventType.LIVE.value]
+        scheduled_items = streams[data.EventType.SCHEDULED.value]
+        all_items = live_items or scheduled_items
+        display_name = (
+            all_items[0].get("display_name") or username
+            if all_items
+            else username
+        )
+        if all_items and self.db.get_subscriptions_for_user(
+            username, platform=data.Platform.YOUTUBE
+        ):
+            self.db.update_display_name(
+                username, display_name, platform=data.Platform.YOUTUBE
+            )
+
+        for event_type in (
+            data.EventType.LIVE.value,
+            data.EventType.SCHEDULED.value,
+        ):
+            await self._process_youtube_event(
+                username, event_type, streams[event_type], display_name
+            )
+        await self._sleep_with_jitter()
+
     async def _check_profile(
         self,
         username: str,
@@ -216,15 +345,21 @@ class Monitor(commands.Cog):
 
         Args:
             username: The username profile to check.
-            platform: Social platform (Platform.THREADS or Platform.INSTAGRAM).
+            platform: Social platform (Platform.THREADS, Platform.INSTAGRAM,
+                or Platform.YOUTUBE).
         """
+        if platform == data.Platform.YOUTUBE:
+            await self._check_youtube_profile(username)
+            return
+
         if platform == data.Platform.INSTAGRAM and self._should_skip_instagram(
             username
         ):
             return
 
         print(
-            f"Checking updates for {platform.capitalize()} profile: @{username}"
+            f"Checking updates for {utils.format_platform_name(platform)} "
+            f"profile: @{username}"
         )
         try:
             posts: list[data.PostDict] = await scraper.scrape_user_posts(
@@ -260,22 +395,22 @@ class Monitor(commands.Cog):
                 f"({display_name}) with {len(post_ids)} existing posts."
             )
             self.db.init_user_seen_posts(username, post_ids, platform=platform)
-            await self._sleep_with_jitter()
-            return
+        else:
+            # Find new posts (oldest first)
+            new_posts = [
+                p
+                for p in reversed(posts)
+                if not self.db.is_post_seen(
+                    username, p["id"], platform=platform
+                )
+            ]
 
-        # Find new posts (oldest first)
-        new_posts = [
-            p
-            for p in reversed(posts)
-            if not self.db.is_post_seen(username, p["id"], platform=platform)
-        ]
-
-        for post in new_posts:
-            should_continue = await self._process_new_post(
-                username, post, display_name, platform
-            )
-            if not should_continue:
-                return
+            for post in new_posts:
+                should_continue = await self._process_new_post(
+                    username, post, display_name, platform
+                )
+                if not should_continue:
+                    return
 
         await self._sleep_with_jitter()
 
@@ -285,6 +420,7 @@ class Monitor(commands.Cog):
         post: data.PostDict,
         display_name: str,
         platform: str | data.Platform = data.Platform.THREADS,
+        event_type: str | data.EventType | None = None,
     ) -> None:
         """Sends notifications to all channels subscribed to a user's new post.
 
@@ -292,11 +428,13 @@ class Monitor(commands.Cog):
             username: The profile username.
             post: The scraped post dictionary.
             display_name: The display name of the poster.
-            platform: The social platform ("threads" or "instagram").
+            platform: The social platform ("threads", "instagram", or
+                "youtube").
+            event_type: Optional event type filter for YouTube subscriptions.
         """
         print(f"New post from {display_name} (@{username}): {post['url']}")
         for sub in self.db.get_subscriptions_for_user(
-            username, platform=platform
+            username, platform=platform, event_type=event_type
         ):
             channel = self.bot.get_channel(sub["channel_id"])
             if not channel:

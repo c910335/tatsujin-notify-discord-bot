@@ -15,6 +15,24 @@ INSTAGRAM_HOSTS = frozenset(
 THREADS_HOSTS = frozenset(
     {"threads.com", "www.threads.com", "threads.net", "www.threads.net"}
 )
+YOUTUBE_HOSTS = frozenset(
+    {
+        "youtube.com",
+        "www.youtube.com",
+        "m.youtube.com",
+        "music.youtube.com",
+    }
+)
+YOUTU_BE_HOSTS = frozenset({"youtu.be", "www.youtu.be"})
+PLATFORM_DISPLAY_NAMES: dict[str, str] = {
+    data.Platform.THREADS.value: "Threads",
+    data.Platform.INSTAGRAM.value: "Instagram",
+    data.Platform.YOUTUBE.value: "YouTube",
+}
+EVENT_TYPE_DISPLAY_NAMES: dict[str, str] = {
+    data.EventType.LIVE.value: "Live",
+    data.EventType.SCHEDULED.value: "Scheduled",
+}
 RESERVED_INSTAGRAM_PATHS = frozenset(
     {
         "accounts",
@@ -30,13 +48,42 @@ RESERVED_INSTAGRAM_PATHS = frozenset(
     }
 )
 USERNAME_RE = re.compile(r"^[A-Za-z0-9._]{1,30}$")
+YOUTUBE_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,30}$")
 POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PLACEHOLDER_RE = re.compile(
     r"\{(?:name|quoted_text|quoted_preview_text|"
-    r"text|preview_text|url|mention)\}"
+    r"text|preview_text|url|mention|scheduled_time)\}"
 )
 USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
 ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
+
+
+def format_platform_name(platform: str | data.Platform) -> str:
+    """Formats a platform identifier into its human-readable display name.
+
+    Args:
+        platform: Platform enum or raw platform string.
+
+    Returns:
+        Formatted display name (e.g., "Threads", "Instagram", "YouTube").
+    """
+    key = str(platform).strip().lower()
+    return PLATFORM_DISPLAY_NAMES.get(key, key.capitalize())
+
+
+def format_event_type_name(event_type: str | data.EventType | None) -> str:
+    """Formats an event type identifier into a display label.
+
+    Args:
+        event_type: EventType enum, string, or None.
+
+    Returns:
+        Formatted label (e.g., "Live", "Scheduled"), or "" if unset.
+    """
+    if not event_type:
+        return ""
+    key = str(event_type).strip().lower()
+    return EVENT_TYPE_DISPLAY_NAMES.get(key, key.capitalize())
 
 
 def is_valid_username(
@@ -51,11 +98,15 @@ def is_valid_username(
     Returns:
         True if the username is safe and syntactically valid.
     """
+    normalized_platform = (
+        str(platform).strip().lower() if platform is not None else None
+    )
+    if normalized_platform in (None, data.Platform.YOUTUBE):
+        return bool(username and YOUTUBE_USERNAME_RE.fullmatch(username))
     if not username or not USERNAME_RE.fullmatch(username):
         return False
     if (
-        platform is not None
-        and str(platform).strip().lower() == data.Platform.INSTAGRAM
+        normalized_platform == data.Platform.INSTAGRAM
         and username.lower() in RESERVED_INSTAGRAM_PATHS
     ):
         return False
@@ -119,14 +170,87 @@ def _extract_from_threads_path(path: str) -> str:
     return ""
 
 
+def _extract_from_youtube_path(path: str, query: str) -> str:
+    """Extracts a video ID or channel handle from a YouTube URL path/query.
+
+    Args:
+        path: URL path component.
+        query: URL query string component.
+
+    Returns:
+        Extracted video ID or channel handle, or empty string if unsupported.
+    """
+    segments = [seg for seg in path.split("/") if seg]
+    if not segments:
+        return ""
+    first = segments[0].lower()
+    if first == "watch":
+        video_ids = parse.parse_qs(query).get("v", [])
+        return video_ids[0].strip() if video_ids else ""
+    if first in {"live", "shorts", "embed"} and len(segments) >= 2:
+        return segments[1]
+    if segments[0].startswith("@"):
+        return segments[0].lstrip("@")
+    return ""
+
+
+def _extract_from_youtu_be_path(path: str) -> str:
+    """Extracts a video ID from a youtu.be short URL path.
+
+    Args:
+        path: URL path component.
+
+    Returns:
+        Extracted video ID, or empty string if missing.
+    """
+    segments = [seg for seg in path.split("/") if seg]
+    return segments[0] if segments else ""
+
+
+def _parse_known_host_url(
+    parsed: parse.ParseResult,
+) -> tuple[str, str] | None:
+    """Resolves a parsed URL for supported social platform hosts.
+
+    Args:
+        parsed: The urllib.parse.ParseResult for a candidate URL.
+
+    Returns:
+        A (platform, identifier) tuple if the host is recognized, else None.
+    """
+    host = (parsed.hostname or "").lower()
+    if host in INSTAGRAM_HOSTS:
+        return (
+            data.Platform.INSTAGRAM.value,
+            _extract_from_instagram_path(parsed.path),
+        )
+    if host in THREADS_HOSTS:
+        return (
+            data.Platform.THREADS.value,
+            _extract_from_threads_path(parsed.path),
+        )
+    if host in YOUTUBE_HOSTS:
+        return (
+            data.Platform.YOUTUBE.value,
+            _extract_from_youtube_path(parsed.path, parsed.query),
+        )
+    if host in YOUTU_BE_HOSTS:
+        return (
+            data.Platform.YOUTUBE.value,
+            _extract_from_youtu_be_path(parsed.path),
+        )
+    return None
+
+
 def parse_target_input(
     raw_input: str,
     default_platform: str | data.Platform | None = data.Platform.THREADS,
 ) -> tuple[str | None, str]:
     """Parses a raw input string (username or URL) into (platform, identifier).
 
-    Supports Threads and Instagram profile URLs, post/reel URLs, and handles.
-    Validates URL hostnames via urllib.parse to prevent domain spoofing.
+    Supports Threads, Instagram, and YouTube profile URLs, post/video URLs,
+    and handles. Validates URL hostnames via urllib.parse to prevent domain
+    spoofing.
 
     Args:
         raw_input: The raw string entered by the user.
@@ -149,19 +273,11 @@ def parse_target_input(
         candidate = cleaned if has_scheme else f"https://{cleaned}"
         try:
             parsed = parse.urlparse(candidate)
-            host = (parsed.hostname or "").lower()
         except ValueError:
             return fallback, ""
-        if host in INSTAGRAM_HOSTS:
-            return (
-                data.Platform.INSTAGRAM.value,
-                _extract_from_instagram_path(parsed.path),
-            )
-        if host in THREADS_HOSTS:
-            return (
-                data.Platform.THREADS.value,
-                _extract_from_threads_path(parsed.path),
-            )
+        resolved = _parse_known_host_url(parsed)
+        if resolved is not None:
+            return resolved
         if has_scheme:
             return fallback, ""
 
@@ -314,6 +430,29 @@ def _quote_text(text: str) -> str:
     return f"\n{quoted}\n"
 
 
+def _resolve_post_url(platform: str, post: data.PostDict) -> str:
+    """Resolves the canonical notification URL for a scraped post.
+
+    Args:
+        platform: Normalized lowercase platform string.
+        post: The scraped post dictionary.
+
+    Returns:
+        The resolved post or video URL string.
+    """
+    if post.get("url"):
+        return str(post["url"])
+    if platform == data.Platform.YOUTUBE:
+        return f"https://youtu.be/{post['code']}"
+    if platform == data.Platform.INSTAGRAM:
+        return f"https://www.instagram.com/p/{post['code']}/"
+    if post.get("username"):
+        return (
+            f"https://www.threads.com/@{post['username']}/post/{post['code']}"
+        )
+    return f"https://www.threads.com/post/{post['code']}"
+
+
 def format_notification(
     sub: data.SubscriptionDict, post: data.PostDict, display_name: str
 ) -> str:
@@ -332,30 +471,24 @@ def format_notification(
     """
     mention_str = sub["mention"] if sub.get("mention") else ""
     platform = str(sub.get("platform", "threads")).strip().lower()
-    if post.get("url"):
-        url = post["url"]
-    elif platform == "instagram":
-        url = f"https://www.instagram.com/p/{post['code']}/"
-    elif post.get("username"):
-        url = f"https://www.threads.com/@{post['username']}/post/{post['code']}"
-    else:
-        url = f"https://www.threads.com/post/{post['code']}"
+    url = _resolve_post_url(platform, post)
 
     message_template = sub["message"]
     if mention_str and "{mention}" not in message_template:
         message_template = f"{mention_str} {message_template}"
 
-    safe_name = discord.utils.escape_mentions(display_name)
     safe_text = discord.utils.escape_mentions(post.get("text") or "")
     preview_text = get_preview_text(safe_text)
+    raw_ts = post.get("timestamp") or 0
     replacements = {
-        "{name}": safe_name,
+        "{name}": discord.utils.escape_mentions(display_name),
         "{quoted_text}": _quote_text(safe_text),
         "{quoted_preview_text}": _quote_text(preview_text),
         "{text}": safe_text,
         "{preview_text}": preview_text,
         "{url}": url,
         "{mention}": mention_str,
+        "{scheduled_time}": f"<t:{raw_ts}:F>" if raw_ts > 0 else "",
     }
     msg = PLACEHOLDER_RE.sub(
         lambda match: replacements[match.group(0)], message_template

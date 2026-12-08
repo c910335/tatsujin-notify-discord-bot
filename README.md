@@ -2,7 +2,7 @@
 
 [![Python Unit Tests and Coverage](https://github.com/c910335/tatsujin-notify-discord-bot/actions/workflows/python-tests.yml/badge.svg)](https://github.com/c910335/tatsujin-notify-discord-bot/actions/workflows/python-tests.yml)
 
-A Discord bot for [Threads](https://www.threads.com) and [Instagram](https://www.instagram.com) profile post notifications.
+A Discord bot for [Threads](https://www.threads.com), [Instagram](https://www.instagram.com), and [YouTube](https://www.youtube.com) (live & scheduled stream) notifications.
 
 ## Installation
 
@@ -64,43 +64,50 @@ python src/main.py
 
 ## Commands
 
-All commands are restricted to server administrators. Target input accepts usernames (e.g. `c910335`, `snackssion.ig`) or full profile / post URLs (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`). When a URL is provided, the platform is automatically detected.
+All commands are restricted to server administrators. Target input accepts usernames/handles (e.g. `c910335`, `snackssion.ig`, `LofiGirl`) or full profile / post / video URLs (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`, `https://www.youtube.com/@LofiGirl`, `https://youtu.be/4t4AQ15yj1M`). When a URL is provided, the platform is automatically detected.
 
-- `/subscribe`: Subscribe to a Threads or Instagram user profile for the current channel.
-  - `username` (String): The username or profile URL (e.g. `https://www.threads.net/@c910335` or `https://www.instagram.com/snackssion.ig/`).
-  - `message` (String): The message template to send when the user posts.
+- `/subscribe`: Subscribe to a Threads, Instagram, or YouTube channel for the current channel.
+  - `username` (String): The username/handle or profile URL (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`, or `https://www.youtube.com/@LofiGirl`).
+  - `message` (String): The message template to send when a new post or YouTube stream event is detected.
     Supports `{name}`, `{text}`, `{preview_text}`, `{quoted_text}`,
-    `{quoted_preview_text}`, `{url}`, and `{mention}`. Autocomplete
-    templates are available.
+    `{quoted_preview_text}`, `{url}`, `{mention}`, and `{scheduled_time}`
+    (Discord dynamic timestamp `<t:epoch:F>`). Autocomplete templates are
+    available.
   - `mention` (Mentionable, Optional): The user or role to notify.
     If the template does not explicitly include `{mention}`, it will be
     prepended automatically.
   - `overwrite` (Boolean, Optional): Whether to overwrite an existing
     subscription (defaults to `False`).
   - `include_media` (Boolean, Optional): Whether to include post images/videos
-    in notifications (defaults to `False`).
-  - `platform` (Choice, Optional): `threads` or `instagram` (defaults to
-    `threads`, automatically detected if a URL is provided).
+    or the YouTube stream thumbnail in notifications (defaults to `False`).
+  - `platform` (Choice, Optional): `threads`, `instagram`, or `youtube`
+    (defaults to `threads`, automatically detected if a URL is provided).
+    YouTube subscriptions use `https://youtu.be/<id>` links.
+  - `event_type` (Choice, Optional): YouTube event type — `live` (stream goes
+    live, default) or `scheduled` (upcoming stream waiting room created). Each
+    event type can have its own message template and mention configuration.
 - `/unsubscribe`: Unsubscribe from a profile for the current channel.
   - `username` (String): The username or URL to unsubscribe from.
-  - `platform` (Choice, Optional): Optional platform filter (`threads` or `instagram`).
+  - `platform` (Choice, Optional): Optional platform filter (`threads`, `instagram`, or `youtube`).
+  - `event_type` (Choice, Optional): Optional YouTube event type filter (`live` or `scheduled`).
 - `/test`: Trigger a test notification to the current channel.
   - `username` (String): The username or profile URL to send a test notification for.
   - `silent` (Boolean): If true, the test notification will be visible only to
     you (ephemeral).
-  - `platform` (Choice, Optional): Optional platform filter (`threads` or `instagram`).
-- `/post`: Send a one-time test notification for a specific post.
-  - `post_id` (String): The specific post ID/code or URL (e.g. `DH_eOgcSUww` or `https://www.instagram.com/p/C_ACjgVvIX4/`).
+  - `platform` (Choice, Optional): Optional platform filter (`threads`, `instagram`, or `youtube`).
+  - `event_type` (Choice, Optional): Optional YouTube event type filter (`live` or `scheduled`).
+- `/post`: Send a one-time test notification for a specific post or YouTube video/stream.
+  - `post_id` (String): The specific post/video ID, code, or URL (e.g. `DH_eOgcSUww`, `https://www.instagram.com/p/C_ACjgVvIX4/`, or `https://youtu.be/4t4AQ15yj1M`).
   - `message` (String): The message template to send. Supports `{name}`,
     `{text}`, `{preview_text}`, `{quoted_text}`, `{quoted_preview_text}`,
     `{url}`, and `{mention}`. Autocomplete templates are available.
   - `mention` (Mentionable, Optional): The user or role to notify.
   - `include_media` (Boolean, Optional): Whether to include post images/videos
-    in notifications (defaults to `False`).
+    or the YouTube thumbnail in notifications (defaults to `False`).
   - `silent` (Boolean, Optional): If true, the test notification will be
     visible only to you (ephemeral, defaults to `False`).
-  - `platform` (Choice, Optional): `threads` or `instagram` (defaults to `threads`, auto-detected if a URL is given).
-- `/list`: List active subscriptions for current channel (ephemeral, tagged with platform badges such as `[Threads]` and `[Instagram]`).
+  - `platform` (Choice, Optional): `threads`, `instagram`, or `youtube` (defaults to `threads`, auto-detected if a URL is given).
+- `/list`: List active subscriptions for current channel (ephemeral, tagged with platform badges such as `[Threads]`, `[Instagram]`, and `[YouTube]`).
 
 ## Development
 

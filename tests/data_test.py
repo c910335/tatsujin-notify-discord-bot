@@ -502,6 +502,77 @@ class DataStoreTest(unittest.TestCase):
         )
         self.assertEqual(len(matched), 1)
 
+        # Unsubscribe with platform=None cleans up YouTube metadata caches
+        self.store.add_subscription(
+            "pekora",
+            111,
+            222,
+            "live!",
+            "",
+            False,
+            platform="youtube",
+            event_type="live",
+        )
+        self.store.add_subscription(
+            "pekora",
+            111,
+            222,
+            "sched!",
+            "",
+            False,
+            platform="youtube",
+            event_type="scheduled",
+        )
+        self.store.init_user_seen_posts(
+            "pekora", ["yt_live_1"], platform="youtube", event_type="live"
+        )
+        self.store.init_user_seen_posts(
+            "pekora",
+            ["yt_sched_1"],
+            platform="youtube",
+            event_type="scheduled",
+        )
+        self.store.update_display_name(
+            "pekora", "Pekora Ch.", platform="youtube"
+        )
+        # Removing only scheduled preserves live seen cache and display name
+        self.assertTrue(
+            self.store.remove_subscription(
+                "pekora", 111, platform="youtube", event_type="scheduled"
+            )
+        )
+        self.assertFalse(
+            self.store.has_seen_posts_entry(
+                "pekora", platform="youtube", event_type="scheduled"
+            )
+        )
+        self.assertTrue(
+            self.store.has_seen_posts_entry(
+                "pekora", platform="youtube", event_type="live"
+            )
+        )
+        self.assertIn("youtube:pekora", self.store.display_names)
+
+        # Removing remaining subscription with platform=None cleans all caches
+        removed = self.store.remove_subscription("pekora", 111, platform=None)
+        self.assertTrue(removed)
+        self.assertFalse(
+            self.store.has_seen_posts_entry(
+                "pekora", platform="youtube", event_type="live"
+            )
+        )
+        self.assertNotIn("youtube:pekora", self.store.display_names)
+
+        # normalize_event_type defaults & invalid fallback
+        self.assertEqual(data.normalize_event_type("threads", "live"), "")
+        self.assertEqual(data.normalize_event_type("youtube", None), "live")
+        self.assertEqual(
+            data.normalize_event_type("youtube", "invalid"), "live"
+        )
+        self.assertEqual(
+            data.normalize_event_type("youtube", "scheduled"), "scheduled"
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

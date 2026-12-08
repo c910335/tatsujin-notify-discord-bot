@@ -538,6 +538,123 @@ class UtilsTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(utils.format_duration(43200), "12h")
         self.assertEqual(utils.format_duration(-5), "0s")
 
+    def test_youtube_url_parsing_validation_and_formatting(self) -> None:
+        """Verifies YouTube URLs, handle validation, platform name, and URLs."""
+        self.assertEqual(utils.format_platform_name("youtube"), "YouTube")
+        self.assertEqual(utils.format_platform_name("instagram"), "Instagram")
+        self.assertEqual(utils.format_platform_name("threads"), "Threads")
+        self.assertEqual(utils.format_platform_name("custom"), "Custom")
+        self.assertEqual(utils.format_event_type_name("live"), "Live")
+        self.assertEqual(utils.format_event_type_name("scheduled"), "Scheduled")
+        self.assertEqual(utils.format_event_type_name("other"), "Other")
+        self.assertEqual(utils.format_event_type_name(""), "")
+        self.assertEqual(utils.format_event_type_name(None), "")
+
+        # YouTube channel URLs & handles (including hyphens)
+        self.assertEqual(
+            utils.parse_target_input("https://www.youtube.com/@LofiGirl"),
+            ("youtube", "LofiGirl"),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.youtube.com/@my-channel/streams"
+            ),
+            ("youtube", "my-channel"),
+        )
+        self.assertEqual(
+            utils.parse_target_input("youtube.com/@LofiGirl/live"),
+            ("youtube", "LofiGirl"),
+        )
+        self.assertEqual(
+            utils.parse_target_input("https://www.youtube.com/"),
+            ("youtube", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input("https://www.youtube.com/feed/trending"),
+            ("youtube", ""),
+        )
+
+        # YouTube video / stream / shorts / youtu.be URLs
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.youtube.com/watch?v=4t4AQ15yj1M&t=10"
+            ),
+            ("youtube", "4t4AQ15yj1M"),
+        )
+        self.assertEqual(
+            utils.parse_target_input("https://www.youtube.com/watch"),
+            ("youtube", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.youtube.com/live/4t4AQ15yj1M"
+            ),
+            ("youtube", "4t4AQ15yj1M"),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://m.youtube.com/shorts/KUFkneOCFos"
+            ),
+            ("youtube", "KUFkneOCFos"),
+        )
+        self.assertEqual(
+            utils.parse_target_input("https://youtu.be/4t4AQ15yj1M?si=xyz"),
+            ("youtube", "4t4AQ15yj1M"),
+        )
+        self.assertEqual(
+            utils.parse_target_input("https://youtu.be/"),
+            ("youtube", ""),
+        )
+
+        # Validation allows hyphens on YouTube/platform-agnostic, not Threads/IG
+        self.assertTrue(utils.is_valid_username("my-yt_ch.1", "youtube"))
+        self.assertTrue(utils.is_valid_username("my-yt_ch.1", None))
+        self.assertFalse(utils.is_valid_username("bad/handle", "youtube"))
+        self.assertFalse(utils.is_valid_username("my-handle", "threads"))
+        self.assertFalse(utils.is_valid_username("my-handle", "instagram"))
+
+        # Notification fallback uses youtu.be and supports include_media
+        sub = _make_sub(
+            "{name} 開台了！{text} {url}",
+            platform="youtube",
+            username="lofigirl",
+            include_media=True,
+        )
+        yt_post: data.PostDict = {
+            "id": "4t4AQ15yj1M",
+            "code": "4t4AQ15yj1M",
+            "username": "lofigirl",
+            "display_name": "Lofi Girl",
+            "text": "christmas lofi radio",
+            "timestamp": 0,
+            "url": None,
+            "media_urls": ["https://i.ytimg.com/vi/4t4AQ15yj1M/hq720.jpg"],
+        }
+        msg = utils.format_notification(sub, yt_post, "Lofi Girl")
+        self.assertEqual(
+            msg,
+            "Lofi Girl 開台了！christmas lofi radio https://youtu.be/4t4AQ15yj1M",
+        )
+        view = utils.get_media_gallery_view(sub, yt_post, msg)
+        self.assertIsNotNone(view)
+
+        # {scheduled_time} formats Unix epoch as Discord timestamp (<t:ts:F>)
+        sched_sub = _make_sub(
+            "{name} 預定 {scheduled_time} 開台！{url}",
+            platform="youtube",
+            username="hololive",
+        )
+        sched_post: data.PostDict = {**yt_post, "timestamp": 1798698600}
+        self.assertEqual(
+            utils.format_notification(sched_sub, sched_post, "hololive"),
+            "hololive 預定 <t:1798698600:F> 開台！https://youtu.be/4t4AQ15yj1M",
+        )
+        # Timestamp 0 yields empty scheduled_time
+        self.assertEqual(
+            utils.format_notification(sched_sub, yt_post, "hololive"),
+            "hololive 預定  開台！https://youtu.be/4t4AQ15yj1M",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,8 +1,8 @@
-"""Web scraper package for Threads and Instagram."""
+"""Web scraper package for Threads, Instagram, and YouTube."""
 
 import browser
 import data
-from scraper import common, instagram, threads
+from scraper import common, instagram, threads, youtube
 from scraper.common import (
     dismiss_login_modal,
     extract_json_scripts,
@@ -26,6 +26,19 @@ from scraper.threads import (
     scrape_threads_post_by_id,
     scrape_threads_user_posts,
 )
+from scraper.youtube import (
+    YouTubeScrapeError,
+    extract_youtube_live_streams_from_html,
+    extract_youtube_post_from_html,
+    extract_youtube_streams_from_html,
+    extract_youtube_upcoming_post_from_html,
+    extract_yt_json_object,
+    scrape_youtube_live_streams,
+    scrape_youtube_post_by_id,
+    scrape_youtube_streams,
+    scrape_youtube_test_stream,
+    scrape_youtube_upcoming_post_by_id,
+)
 
 
 async def scrape_user_posts(
@@ -33,20 +46,26 @@ async def scrape_user_posts(
     username: str,
     platform: str | data.Platform = data.Platform.THREADS,
 ) -> list[data.PostDict]:
-    """Launches Playwright Chromium and scrapes posts for a user profile.
+    """Scrapes latest posts or live streams for a user profile.
 
     Args:
-        browser_inst: The shared Browser instance to borrow contexts from.
+        browser_inst: The shared Browser instance to borrow contexts from
+            (unused for YouTube).
         username: The username profile to scrape.
-        platform: The social platform (Platform.THREADS or Platform.INSTAGRAM).
+        platform: The social platform (Platform.THREADS, Platform.INSTAGRAM,
+            or Platform.YOUTUBE).
 
     Returns:
         A list of scraped post dictionaries belonging to the user.
 
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
+        YouTubeScrapeError: If YouTube HTTP fetching or parsing fails.
     """
-    if str(platform).strip().lower() == data.Platform.INSTAGRAM:
+    normalized = str(platform).strip().lower()
+    if normalized == data.Platform.YOUTUBE:
+        return await scrape_youtube_live_streams(username)
+    if normalized == data.Platform.INSTAGRAM:
         return await scrape_instagram_user_posts(browser_inst, username)
     return await scrape_threads_user_posts(browser_inst, username)
 
@@ -56,20 +75,26 @@ async def scrape_post_by_id(
     post_id: str,
     platform: str | data.Platform = data.Platform.THREADS,
 ) -> data.PostDict | None:
-    """Launches Playwright and scrapes a specific post by its ID/code.
+    """Scrapes a specific post or video by its ID/code.
 
     Args:
-        browser_inst: The shared Browser instance to borrow contexts from.
-        post_id: The shortcode of the post (e.g. "DH_eOgcSUww").
-        platform: The social platform (Platform.THREADS or Platform.INSTAGRAM).
+        browser_inst: The shared Browser instance to borrow contexts from
+            (unused for YouTube).
+        post_id: The shortcode or video ID of the post (e.g. "DH_eOgcSUww").
+        platform: The social platform (Platform.THREADS, Platform.INSTAGRAM,
+            or Platform.YOUTUBE).
 
     Returns:
         The scraped post dictionary, or None if not found.
 
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
+        YouTubeScrapeError: If YouTube HTTP fetching fails.
     """
-    if str(platform).strip().lower() == data.Platform.INSTAGRAM:
+    normalized = str(platform).strip().lower()
+    if normalized == data.Platform.YOUTUBE:
+        return await scrape_youtube_post_by_id(post_id)
+    if normalized == data.Platform.INSTAGRAM:
         return await scrape_instagram_post_by_id(browser_inst, post_id)
     return await scrape_threads_post_by_id(browser_inst, post_id)
 
@@ -78,7 +103,9 @@ __all__ = [
     "common",
     "threads",
     "instagram",
+    "youtube",
     "InstagramRateLimitError",
+    "YouTubeScrapeError",
     "find_key_in_dict",
     "extract_json_scripts",
     "extract_single_media_url",
@@ -91,10 +118,20 @@ __all__ = [
     "extract_threads_posts_from_html",
     "extract_instagram_posts_from_html",
     "extract_instagram_single_post_from_html",
+    "extract_yt_json_object",
+    "extract_youtube_live_streams_from_html",
+    "extract_youtube_streams_from_html",
+    "extract_youtube_post_from_html",
+    "extract_youtube_upcoming_post_from_html",
     "scrape_user_posts",
     "scrape_post_by_id",
     "scrape_threads_user_posts",
     "scrape_threads_post_by_id",
     "scrape_instagram_user_posts",
     "scrape_instagram_post_by_id",
+    "scrape_youtube_live_streams",
+    "scrape_youtube_streams",
+    "scrape_youtube_test_stream",
+    "scrape_youtube_post_by_id",
+    "scrape_youtube_upcoming_post_by_id",
 ]
