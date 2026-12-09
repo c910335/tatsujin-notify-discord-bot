@@ -28,6 +28,7 @@ from scraper.threads import (
 )
 from scraper.youtube import (
     YouTubeScrapeError,
+    enrich_youtube_post,
     extract_youtube_live_streams_from_html,
     extract_youtube_post_from_html,
     extract_youtube_streams_from_html,
@@ -134,4 +135,5 @@ __all__ = [
     "scrape_youtube_test_stream",
     "scrape_youtube_post_by_id",
     "scrape_youtube_upcoming_post_by_id",
+    "enrich_youtube_post",
 ]

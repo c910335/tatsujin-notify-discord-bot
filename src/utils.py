@@ -52,7 +52,7 @@ YOUTUBE_USERNAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,30}$")
 POST_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 PLACEHOLDER_RE = re.compile(
     r"\{(?:name|quoted_text|quoted_preview_text|"
-    r"text|preview_text|url|mention|scheduled_time)\}"
+    r"text|preview_text|url|mention|time)\}"
 )
 USER_MENTION_RE = re.compile(r"<@!?(\d+)>")
 ROLE_MENTION_RE = re.compile(r"<@&(\d+)>")
@@ -488,7 +488,7 @@ def format_notification(
         "{preview_text}": preview_text,
         "{url}": url,
         "{mention}": mention_str,
-        "{scheduled_time}": f"<t:{raw_ts}:F>" if raw_ts > 0 else "",
+        "{time}": f"<t:{raw_ts}:F>" if raw_ts > 0 else "",
     }
     msg = PLACEHOLDER_RE.sub(
         lambda match: replacements[match.group(0)], message_template

@@ -904,65 +904,80 @@ class TestYouTubeScraperAsync(unittest.IsolatedAsyncioTestCase):
 
     async def test_scrape_youtube_test_stream_priority_and_merge(self) -> None:
         """Verifies scrape_youtube_test_stream fallback & field merging."""
-        base_sched: data.PostDict = {
-            "id": "sched1",
-            "code": "sched1",
-            "username": "chan",
-            "display_name": "Base Name",
-            "text": "Base Title",
-            "timestamp": 0,
-            "url": "https://youtu.be/sched1",
-            "media_urls": ["https://img/base.jpg"],
-        }
-        base_ended: data.PostDict = {
-            **base_sched,
-            "id": "vod1",
-            "code": "vod1",
-            "text": "Ended VOD",
-            "url": "https://youtu.be/vod1",
-        }
+
+        def _post(vid: str, text: str = "Base Title") -> data.PostDict:
+            return {
+                "id": vid,
+                "code": vid,
+                "username": "chan",
+                "display_name": "Base Name",
+                "text": text,
+                "timestamp": 0,
+                "url": f"https://youtu.be/{vid}",
+                "media_urls": ["https://img/base.jpg"],
+            }
+
+        base_sched, base_ended = _post("sched1"), _post("vod1", "Ended VOD")
+        base_live = _post("live1", "Live Title")
         empty_enriched: data.PostDict = {
-            "id": "vod1",
-            "code": "vod1",
-            "username": "chan",
+            **base_ended,
             "display_name": "",
             "text": "",
             "timestamp": 1796600000,
-            "url": "https://youtu.be/vod1",
             "media_urls": [],
         }
 
-        # Unverified scheduled candidate falls through to ended[0] and
-        # preserves non-empty base fields when watch-page fields are empty
+        # Unverified scheduled falls through to ended[0], preserving base fields
+        with mock.patch.multiple(
+            youtube,
+            scrape_youtube_streams=mock.AsyncMock(
+                return_value={
+                    "live": [],
+                    "scheduled": [base_sched],
+                    "ended": [base_ended],
+                }
+            ),
+            scrape_youtube_upcoming_post_by_id=mock.AsyncMock(
+                return_value=None
+            ),
+            scrape_youtube_post_by_id=mock.AsyncMock(
+                return_value=empty_enriched
+            ),
+        ):
+            res = await youtube.scrape_youtube_test_stream("chan", "scheduled")
+        self.assertEqual(res, {**base_ended, "timestamp": 1796600000})
+
+        # Live stream in /test is enriched via watch page (timestamp + thumb)
+        enriched_live: data.PostDict = {
+            **base_live,
+            "timestamp": 1796700000,
+            "media_urls": ["https://img/live_max.jpg"],
+        }
+        with mock.patch.multiple(
+            youtube,
+            scrape_youtube_streams=mock.AsyncMock(
+                return_value={
+                    "live": [base_live],
+                    "scheduled": [],
+                    "ended": [base_ended],
+                }
+            ),
+            scrape_youtube_post_by_id=mock.AsyncMock(
+                return_value=enriched_live
+            ),
+        ):
+            live_res = await youtube.scrape_youtube_test_stream("chan", "live")
+        self.assertEqual(live_res, enriched_live)
+
+        # enrich_youtube_post falls back gracefully on YouTubeScrapeError
         with mock.patch.object(
             youtube,
-            "scrape_youtube_streams",
-            return_value={
-                "live": [],
-                "scheduled": [base_sched],
-                "ended": [base_ended],
-            },
+            "scrape_youtube_post_by_id",
+            side_effect=youtube.YouTubeScrapeError("HTTP 503"),
         ):
-            with mock.patch.object(
-                youtube,
-                "scrape_youtube_upcoming_post_by_id",
-                return_value=None,
-            ):
-                with mock.patch.object(
-                    youtube,
-                    "scrape_youtube_post_by_id",
-                    return_value=empty_enriched,
-                ):
-                    result = await youtube.scrape_youtube_test_stream(
-                        "chan", data.EventType.SCHEDULED.value
-                    )
-        self.assertIsNotNone(result)
-        assert result is not None
-        self.assertEqual(result["id"], "vod1")
-        self.assertEqual(result["text"], "Ended VOD")
-        self.assertEqual(result["display_name"], "Base Name")
-        self.assertEqual(result["media_urls"], ["https://img/base.jpg"])
-        self.assertEqual(result["timestamp"], 1796600000)
+            self.assertEqual(
+                await youtube.enrich_youtube_post(base_live), base_live
+            )
 
 
 if __name__ == "__main__":

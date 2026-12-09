@@ -177,6 +177,9 @@ def _find_channel_sub(
 ) -> data.SubscriptionDict | None:
     """Finds a matching subscription for a user in a specific channel.
 
+    When event_type is omitted and a YouTube target has both scheduled and
+    live subscriptions, prefers the live subscription.
+
     Args:
         db: The DataStore instance.
         username: The cleaned username.
@@ -191,7 +194,14 @@ def _find_channel_sub(
         username, platform=platform, event_type=event_type
     )
     channel_subs = [s for s in subs if s["channel_id"] == channel_id]
-    return channel_subs[0] if channel_subs else None
+    if not channel_subs:
+        return None
+    first = channel_subs[0]
+    if event_type is None and first.get("platform") == data.Platform.YOUTUBE:
+        for sub in channel_subs:
+            if sub.get("event_type") == data.EventType.LIVE:
+                return sub
+    return first
 
 
 async def _fetch_test_user_post(
@@ -427,7 +437,7 @@ class Commands(commands.Cog):
         ),
         message=(
             "Template: {name}, {text}, {preview_text}, {quoted_text}, "
-            "{url}, {mention}, {scheduled_time}"
+            "{url}, {mention}, {time}"
         ),
         mention="The role or user to notify when a new post/stream is found",
         overwrite=(
@@ -830,7 +840,7 @@ class Commands(commands.Cog):
         ),
         message=(
             "Template: {name}, {text}, {preview_text}, {quoted_text}, "
-            "{url}, {mention}, {scheduled_time}"
+            "{url}, {mention}, {time}"
         ),
         mention="The role or user to notify",
         include_media=(

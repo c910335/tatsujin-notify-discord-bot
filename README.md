@@ -64,15 +64,15 @@ python src/main.py
 
 ## Commands
 
-All commands are restricted to server administrators. Target input accepts usernames/handles (e.g. `c910335`, `snackssion.ig`, `LofiGirl`) or full profile / post / video URLs (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`, `https://www.youtube.com/@LofiGirl`, `https://youtu.be/4t4AQ15yj1M`). When a URL is provided, the platform is automatically detected.
+All commands are restricted to server administrators. Target input accepts usernames/handles (e.g. `c910335`, `snackssion.ig`, `PumaShen`) or full profile / post / video URLs (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`, `https://www.youtube.com/@PumaShen`, `https://youtu.be/b61veBj9mmc`). When a URL is provided, the platform is automatically detected.
 
 - `/subscribe`: Subscribe to a Threads, Instagram, or YouTube channel for the current channel.
-  - `username` (String): The username/handle or profile URL (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`, or `https://www.youtube.com/@LofiGirl`).
+  - `username` (String): The username/handle or profile URL (e.g. `https://www.threads.net/@c910335`, `https://www.instagram.com/snackssion.ig/`, or `https://www.youtube.com/@PumaShen`).
   - `message` (String): The message template to send when a new post or YouTube stream event is detected.
     Supports `{name}`, `{text}`, `{preview_text}`, `{quoted_text}`,
-    `{quoted_preview_text}`, `{url}`, `{mention}`, and `{scheduled_time}`
-    (Discord dynamic timestamp `<t:epoch:F>`). Autocomplete templates are
-    available.
+    `{quoted_preview_text}`, `{url}`, `{mention}`, and `{time}`
+    (Discord dynamic timestamp `<t:epoch:F>` for post publish or stream start
+    time). Autocomplete templates are available.
   - `mention` (Mentionable, Optional): The user or role to notify.
     If the template does not explicitly include `{mention}`, it will be
     prepended automatically.
@@ -95,12 +95,12 @@ All commands are restricted to server administrators. Target input accepts usern
   - `silent` (Boolean): If true, the test notification will be visible only to
     you (ephemeral).
   - `platform` (Choice, Optional): Optional platform filter (`threads`, `instagram`, or `youtube`).
-  - `event_type` (Choice, Optional): Optional YouTube event type filter (`live` or `scheduled`).
+  - `event_type` (Choice, Optional): Optional YouTube event type filter (`live` or `scheduled`; defaults to `live` when both exist).
 - `/post`: Send a one-time test notification for a specific post or YouTube video/stream.
-  - `post_id` (String): The specific post/video ID, code, or URL (e.g. `DH_eOgcSUww`, `https://www.instagram.com/p/C_ACjgVvIX4/`, or `https://youtu.be/4t4AQ15yj1M`).
+  - `post_id` (String): The specific post/video ID, code, or URL (e.g. `DH_eOgcSUww`, `https://www.instagram.com/p/C_ACjgVvIX4/`, or `https://youtu.be/b61veBj9mmc`).
   - `message` (String): The message template to send. Supports `{name}`,
     `{text}`, `{preview_text}`, `{quoted_text}`, `{quoted_preview_text}`,
-    `{url}`, and `{mention}`. Autocomplete templates are available.
+    `{url}`, `{mention}`, and `{time}`. Autocomplete templates are available.
   - `mention` (Mentionable, Optional): The user or role to notify.
   - `include_media` (Boolean, Optional): Whether to include post images/videos
     or the YouTube thumbnail in notifications (defaults to `False`).

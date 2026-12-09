@@ -638,9 +638,9 @@ class UtilsTest(unittest.IsolatedAsyncioTestCase):
         view = utils.get_media_gallery_view(sub, yt_post, msg)
         self.assertIsNotNone(view)
 
-        # {scheduled_time} formats Unix epoch as Discord timestamp (<t:ts:F>)
+        # {time} formats Unix epoch as Discord dynamic timestamp (<t:ts:F>)
         sched_sub = _make_sub(
-            "{name} 預定 {scheduled_time} 開台！{url}",
+            "{name} 預定 {time} 開台！{url}",
             platform="youtube",
             username="hololive",
         )
@@ -649,7 +649,7 @@ class UtilsTest(unittest.IsolatedAsyncioTestCase):
             utils.format_notification(sched_sub, sched_post, "hololive"),
             "hololive 預定 <t:1798698600:F> 開台！https://youtu.be/4t4AQ15yj1M",
         )
-        # Timestamp 0 yields empty scheduled_time
+        # Timestamp 0 yields empty {time}
         self.assertEqual(
             utils.format_notification(sched_sub, yt_post, "hololive"),
             "hololive 預定  開台！https://youtu.be/4t4AQ15yj1M",

@@ -66,7 +66,7 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             "pekora",
             111,
             222,
-            "{name} 開台啦！{text} {url}",
+            "{name} 於 {time} 開台啦！{text} {url}",
             "",
             False,
             include_media=True,
@@ -132,7 +132,7 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Poll 3: channel goes live -> immediately notifies with thumbnail view
+        # Poll 3: channel goes live -> enriches via watch page and notifies
         live_stream: data.PostDict = {
             "id": "yt_live_1",
             "code": "yt_live_1",
@@ -143,6 +143,13 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             "url": "https://youtu.be/yt_live_1",
             "media_urls": ["https://i.ytimg.com/vi/yt_live_1/hq720.jpg"],
         }
+        enriched_live: data.PostDict = {
+            **live_stream,
+            "timestamp": 1798600000,
+            "media_urls": [
+                "https://i.ytimg.com/vi/yt_live_1/maxresdefault.jpg"
+            ],
+        }
         with mock.patch(
             "scraper.scrape_youtube_streams",
             return_value={
@@ -151,9 +158,21 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
                 "ended": [ended_vod],
             },
         ):
-            await self.monitor_cog._check_profile("pekora", platform="youtube")
+            with mock.patch(
+                "scraper.youtube.scrape_youtube_post_by_id",
+                return_value=enriched_live,
+            ):
+                await self.monitor_cog._check_profile(
+                    "pekora", platform="youtube"
+                )
         mock_channel.send.assert_called_once()
-        self.assertIn("view", mock_channel.send.call_args[1])
+        sent_view = mock_channel.send.call_args[1]["view"]
+        text_item, gallery_item = sent_view.children
+        self.assertIn("<t:1798600000:F>", text_item.content)
+        self.assertEqual(
+            [item.media.url for item in gallery_item.items],
+            ["https://i.ytimg.com/vi/yt_live_1/maxresdefault.jpg"],
+        )
         self.assertTrue(
             self.db.is_post_seen(
                 "pekora", "yt_live_1", platform="youtube", event_type="live"
@@ -198,7 +217,7 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             "holo",
             111,
             222,
-            "{name} 預定 {scheduled_time} 開台：{text} {url}",
+            "{name} 預定 {time} 開台：{text} {url}",
             "",
             False,
             include_media=False,
@@ -288,13 +307,20 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Poll 3: sched_ok goes live -> still notifies live subscription!
+        # Poll 3: sched_ok goes live -> still notifies live subscription even
+        # when optional watch-page enrichment fails!
         mock_channel.send.reset_mock()
         with mock.patch(
             "scraper.scrape_youtube_streams",
             return_value={"live": [sched_new], "scheduled": [freechat]},
         ):
-            await self.monitor_cog._check_profile("holo", platform="youtube")
+            with mock.patch(
+                "scraper.youtube.scrape_youtube_post_by_id",
+                side_effect=scraper.YouTubeScrapeError("HTTP 503"),
+            ):
+                await self.monitor_cog._check_profile(
+                    "holo", platform="youtube"
+                )
         mock_channel.send.assert_called_once()
         self.assertIn("開台了", mock_channel.send.call_args[0][0])
 
@@ -412,12 +438,18 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             "scraper.scrape_youtube_streams",
             return_value={"live": [item2, item1], "scheduled": []},
         ):
-            with mock.patch.object(
-                self.monitor_cog, "_send_alerts", side_effect=_unsub_on_send
-            ) as mock_send2:
-                await self.monitor_cog._check_profile(
-                    "race_yt", platform="youtube"
-                )
+            with mock.patch(
+                "scraper.youtube.scrape_youtube_post_by_id",
+                return_value=None,
+            ):
+                with mock.patch.object(
+                    self.monitor_cog,
+                    "_send_alerts",
+                    side_effect=_unsub_on_send,
+                ) as mock_send2:
+                    await self.monitor_cog._check_profile(
+                        "race_yt", platform="youtube"
+                    )
         self.assertEqual(mock_send2.call_count, 1)
         self.assertFalse(
             self.db.has_seen_posts_entry(
@@ -456,15 +488,23 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             "scraper.scrape_youtube_streams",
             return_value={"live": [item2, item1], "scheduled": []},
         ):
-            with mock.patch.object(
-                self.monitor_cog, "_send_alerts", new_callable=mock.AsyncMock
-            ) as mock_send3:
+            with mock.patch(
+                "scraper.youtube.scrape_youtube_post_by_id",
+                return_value=None,
+            ):
                 with mock.patch.object(
-                    self.db, "mark_post_seen", side_effect=_unsub_after_mark
-                ):
-                    await self.monitor_cog._check_profile(
-                        "race_yt", platform="youtube"
-                    )
+                    self.monitor_cog,
+                    "_send_alerts",
+                    new_callable=mock.AsyncMock,
+                ) as mock_send3:
+                    with mock.patch.object(
+                        self.db,
+                        "mark_post_seen",
+                        side_effect=_unsub_after_mark,
+                    ):
+                        await self.monitor_cog._check_profile(
+                            "race_yt", platform="youtube"
+                        )
         self.assertEqual(mock_send3.call_count, 1)
 
 

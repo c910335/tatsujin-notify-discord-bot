@@ -147,9 +147,16 @@ class TestYouTubeCommands(unittest.IsolatedAsyncioTestCase):
                 "username": "lofigirl",
                 "display_name": "Lofi Girl Radio",
                 "text": "24/7 beats to study to",
-                "timestamp": 1700000000,
+                "timestamp": 0,
                 "url": "https://youtu.be/ytCmdLive01",
                 "media_urls": ["https://i.ytimg.com/vi/ytCmdLive01/hq720.jpg"],
+            }
+            enriched_live: data.PostDict = {
+                **live_post,
+                "timestamp": 1700000000,
+                "media_urls": [
+                    "https://i.ytimg.com/vi/ytCmdLive01/maxresdefault.jpg"
+                ],
             }
             with mock.patch(
                 "scraper.youtube.scrape_youtube_streams",
@@ -159,13 +166,22 @@ class TestYouTubeCommands(unittest.IsolatedAsyncioTestCase):
                     "ended": [],
                 },
             ):
-                await self.commands_cog.test_notify.callback(
-                    self.commands_cog,
-                    mock_interaction,
-                    "https://www.youtube.com/@LofiGirl",
-                    False,
-                )
-            self.assertIn("view", mock_interaction.followup.send.call_args[1])
+                with mock.patch(
+                    "scraper.youtube.scrape_youtube_post_by_id",
+                    return_value=enriched_live,
+                ):
+                    await self.commands_cog.test_notify.callback(
+                        self.commands_cog,
+                        mock_interaction,
+                        "https://www.youtube.com/@LofiGirl",
+                        False,
+                    )
+            live_view = mock_interaction.followup.send.call_args[1]["view"]
+            _, live_gallery = live_view.children
+            self.assertEqual(
+                [item.media.url for item in live_gallery.items],
+                ["https://i.ytimg.com/vi/ytCmdLive01/maxresdefault.jpg"],
+            )
 
             # /post with youtu.be URL
             mock_interaction.followup.send.reset_mock()
@@ -254,7 +270,7 @@ class TestYouTubeCommands(unittest.IsolatedAsyncioTestCase):
                 self.commands_cog,
                 interaction=mock_interaction,
                 username="https://www.youtube.com/@hololive",
-                message="{name} 預定 {scheduled_time} 開台：{text} {url}",
+                message="{name} 預定 {time} 開台：{text} {url}",
                 include_media=True,
                 platform="youtube",
                 event_type="scheduled",
@@ -382,7 +398,7 @@ class TestYouTubeCommands(unittest.IsolatedAsyncioTestCase):
             "pumashen",
             111,
             222,
-            "{name} 預定 {scheduled_time} 開台：{text} {url}",
+            "{name} 預定 {time} 開台：{text} {url}",
             "",
             False,
             include_media=True,
@@ -407,7 +423,7 @@ class TestYouTubeCommands(unittest.IsolatedAsyncioTestCase):
 
         with mock.patch.object(config, "ADMIN_CHANNEL_ID", 0):
             # 1. Scheduled subscription falls back to enriched ended VOD,
-            #    populating {scheduled_time} and max-res MediaGallery thumb
+            #    populating {time} and max-res MediaGallery thumb
             with mock.patch(
                 "scraper.youtube.scrape_youtube_streams",
                 return_value={
@@ -461,6 +477,93 @@ class TestYouTubeCommands(unittest.IsolatedAsyncioTestCase):
             sent_live = mock_interaction.followup.send.call_args[0][0]
             self.assertIn("https://youtu.be/vod_latest", sent_live)
             self.assertIn("Last Night Live", sent_live)
+
+    async def test_youtube_test_prefers_live_when_event_type_omitted(
+        self,
+    ) -> None:
+        """Verifies /test prefers live over scheduled when event_type=None."""
+        mock_interaction = mock.MagicMock(spec=discord.Interaction)
+        mock_interaction.channel_id = 111
+        mock_interaction.guild_id = 222
+        mock_interaction.user.name = "adminuser"
+        mock_interaction.user.mention = "<@admin>"
+        mock_interaction.command.name = "test"
+        mock_interaction.response = mock.MagicMock()
+        mock_interaction.response.defer = mock.AsyncMock()
+        mock_interaction.followup = mock.MagicMock()
+        mock_interaction.followup.send = mock.AsyncMock()
+
+        # Add scheduled FIRST, then live SECOND (mirroring real data.json order)
+        self.db.add_subscription(
+            "pumashen",
+            111,
+            222,
+            "SCHED: {text} {url}",
+            "",
+            False,
+            platform="youtube",
+            event_type="scheduled",
+        )
+        self.db.add_subscription(
+            "pumashen",
+            111,
+            222,
+            "LIVE: {text} {url}",
+            "",
+            False,
+            platform="youtube",
+            event_type="live",
+        )
+        sample_stream: data.PostDict = {
+            "id": "stream1",
+            "code": "stream1",
+            "username": "pumashen",
+            "display_name": "Puma Shen",
+            "text": "Live Show",
+            "timestamp": 1796700000,
+            "url": "https://youtu.be/stream1",
+            "media_urls": [],
+        }
+
+        with mock.patch.object(config, "ADMIN_CHANNEL_ID", 0):
+            with mock.patch(
+                "scraper.scrape_youtube_test_stream",
+                return_value=sample_stream,
+            ) as mock_scrape:
+                await self.commands_cog.test_notify.callback(
+                    self.commands_cog,
+                    mock_interaction,
+                    "https://www.youtube.com/@pumashen",
+                    True,
+                    event_type=None,
+                )
+            mock_scrape.assert_awaited_once_with("pumashen", "live")
+            self.assertIn(
+                "LIVE: Live Show",
+                mock_interaction.followup.send.call_args[0][0],
+            )
+
+            # When only scheduled exists, omitting event_type tests scheduled
+            self.db.remove_subscription(
+                "pumashen", 111, platform="youtube", event_type="live"
+            )
+            mock_interaction.followup.send.reset_mock()
+            with mock.patch(
+                "scraper.scrape_youtube_test_stream",
+                return_value=sample_stream,
+            ) as mock_scrape2:
+                await self.commands_cog.test_notify.callback(
+                    self.commands_cog,
+                    mock_interaction,
+                    "https://www.youtube.com/@pumashen",
+                    True,
+                    event_type=None,
+                )
+            mock_scrape2.assert_awaited_once_with("pumashen", "scheduled")
+            self.assertIn(
+                "SCHED: Live Show",
+                mock_interaction.followup.send.call_args[0][0],
+            )
 
     def test_slash_command_descriptions_within_discord_limit(self) -> None:
         """Verifies all command & option descriptions fit within 100 chars."""

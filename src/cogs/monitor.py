@@ -257,7 +257,6 @@ class Monitor(commands.Cog):
                 username, platform=data.Platform.YOUTUBE, event_type=event_type
             ):
                 return
-            post_to_send = post
             if event_type == data.EventType.SCHEDULED:
                 verified = await scraper.scrape_youtube_upcoming_post_by_id(
                     post["code"]
@@ -278,10 +277,12 @@ class Monitor(commands.Cog):
                 post_to_send = {
                     **post,
                     "text": verified["text"] or post["text"],
-                    "timestamp": verified["timestamp"],
+                    "timestamp": verified["timestamp"] or post["timestamp"],
                     "display_name": verified["display_name"] or display_name,
                     "media_urls": verified["media_urls"] or post["media_urls"],
                 }
+            else:
+                post_to_send = await scraper.enrich_youtube_post(post)
             if not self.db.get_subscriptions_for_user(
                 username, platform=data.Platform.YOUTUBE, event_type=event_type
             ):

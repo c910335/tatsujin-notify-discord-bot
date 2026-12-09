@@ -720,10 +720,36 @@ def _merge_enriched_post(
     return {
         **base,
         "text": enriched["text"] or base["text"],
-        "timestamp": enriched["timestamp"],
+        "timestamp": enriched["timestamp"] or base["timestamp"],
         "display_name": enriched["display_name"] or base["display_name"],
         "media_urls": enriched["media_urls"] or base["media_urls"],
     }
+
+
+async def enrich_youtube_post(post: data.PostDict) -> data.PostDict:
+    """Enriches a /streams PostDict with watch-page metadata best-effort.
+
+    Falls back to the base PostDict if the watch page is unavailable or raises
+    YouTubeScrapeError, so live and VOD notifications are never blocked.
+
+    Args:
+        post: Candidate PostDict parsed from /@handle/streams.
+
+    Returns:
+        Enriched PostDict with start/publish timestamp and max-res thumbnail
+        when available, otherwise the original PostDict.
+    """
+    try:
+        detailed = await scrape_youtube_post_by_id(post["code"])
+    except YouTubeScrapeError as exc:
+        print(
+            "[YouTube Scraper] Watch enrichment skipped for "
+            f"{post['code']}: {exc}"
+        )
+        return post
+    if detailed is None:
+        return post
+    return _merge_enriched_post(post, detailed)
 
 
 async def scrape_youtube_test_stream(
@@ -745,13 +771,9 @@ async def scrape_youtube_test_stream(
             if verified is not None:
                 return _merge_enriched_post(cand, verified)
     elif streams[data.EventType.LIVE.value]:
-        return streams[data.EventType.LIVE.value][0]
+        return await enrich_youtube_post(streams[data.EventType.LIVE.value][0])
 
     ended = streams.get(ENDED_STREAM_KEY) or []
     if not ended:
         return None
-    latest_ended = ended[0]
-    detailed = await scrape_youtube_post_by_id(latest_ended["code"])
-    if detailed is not None:
-        return _merge_enriched_post(latest_ended, detailed)
-    return latest_ended
+    return await enrich_youtube_post(ended[0])

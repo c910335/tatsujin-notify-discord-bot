@@ -94,7 +94,7 @@ NOTIFICATION_MESSAGE_TEMPLATES = (
     "{mention} **{name}**:{quoted_preview_text}",
     "{mention} **{name}** 開台囉！{quoted_text}",
     "{mention} **{name}** 正在直播：{text}\n{url}",
-    "{mention} **{name}** 預定於 {scheduled_time} 開台！{quoted_text}",
-    "{mention} **{name}** 預告了新直播（{scheduled_time}）：\n{text}\n{url}",
+    "{mention} **{name}** 預定於 {time} 開台！{quoted_text}",
+    "{mention} **{name}** 預告了新直播（{time}）：\n{text}\n{url}",
     "{text}",
 )
