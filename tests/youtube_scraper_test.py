@@ -646,30 +646,21 @@ class TestYouTubeScraperParsing(unittest.TestCase):
             f"{json.dumps(canary_player_payload)}</script>"
         )
         canary_post = youtube.extract_youtube_post_from_html(canary_watch_html)
-        self.assertIsNotNone(canary_post)
-        assert canary_post is not None
-        self.assertEqual(canary_post["id"], "4t4AQ15yj1M")
-        self.assertEqual(canary_post["username"], "lofigirl")
-        self.assertEqual(canary_post["display_name"], "Lofi Girl")
-        self.assertEqual(canary_post["text"], "christmas lofi radio")
-        self.assertEqual(canary_post["url"], "https://youtu.be/4t4AQ15yj1M")
+        self.assertEqual(canary_post, post)
 
         # Edge cases: non-dict microformat / lbd, non-@ profile URL, bad date
         edge_html = _make_watch_html(
             {
                 "playabilityStatus": {"status": "OK"},
-                "videoDetails": {
-                    "videoId": "abc123",
-                    "title": "Edge",
-                },
+                "videoDetails": {"videoId": "abc123", "title": "Edge"},
                 "microformat": {"playerMicroformatRenderer": "invalid"},
             }
         )
         edge_post = youtube.extract_youtube_post_from_html(edge_html)
-        self.assertIsNotNone(edge_post)
         assert edge_post is not None
-        self.assertEqual(edge_post["username"], "")
-        self.assertEqual(edge_post["timestamp"], 0)
+        self.assertEqual(
+            (edge_post["username"], edge_post["timestamp"]), ("", 0)
+        )
 
         channel_url = "https://www.youtube.com/channel/UC1"
         bad_date_html = _make_watch_html(
@@ -686,10 +677,10 @@ class TestYouTubeScraperParsing(unittest.TestCase):
             }
         )
         bad_date_post = youtube.extract_youtube_post_from_html(bad_date_html)
-        self.assertIsNotNone(bad_date_post)
         assert bad_date_post is not None
-        self.assertEqual(bad_date_post["username"], "")
-        self.assertEqual(bad_date_post["timestamp"], 0)
+        self.assertEqual(
+            (bad_date_post["username"], bad_date_post["timestamp"]), ("", 0)
+        )
 
     def test_extract_youtube_upcoming_post_from_html(self) -> None:
         """Verifies upcoming stream verification and UTC date parsing."""
@@ -742,13 +733,28 @@ class TestYouTubeScraperParsing(unittest.TestCase):
         self.assertEqual(up_post["id"], "1hEmuJOxNTI")
         self.assertGreater(up_post["timestamp"], 0)
 
-        # Upcoming without startTimestamp must NOT fall back to publishDate
+        def _slate(start_time: object) -> dict[str, object]:
+            return {
+                "status": "LIVE_STREAM_OFFLINE",
+                "liveStreamability": {
+                    "liveStreamabilityRenderer": {
+                        "offlineSlate": {
+                            "liveStreamOfflineSlateRenderer": {
+                                "scheduledStartTime": start_time
+                            }
+                        }
+                    }
+                },
+            }
+
+        # Unscheduled waiting room (no startTimestamp / valid slate time)
+        # is rejected for scheduled alerts instead of sending empty {time}
         no_start_html = _make_watch_html(
             {
-                "playabilityStatus": {"status": "LIVE_STREAM_OFFLINE"},
+                "playabilityStatus": _slate("not-a-number"),
                 "videoDetails": {
                     "videoId": "up_nostart",
-                    "title": "TBD Stream",
+                    "title": "Instant Waiting Room",
                     "isUpcoming": True,
                 },
                 "microformat": {
@@ -759,20 +765,41 @@ class TestYouTubeScraperParsing(unittest.TestCase):
                 },
             }
         )
-        no_start_post = youtube.extract_youtube_upcoming_post_from_html(
-            no_start_html
+        self.assertIsNone(
+            youtube.extract_youtube_upcoming_post_from_html(no_start_html)
         )
-        self.assertIsNotNone(no_start_post)
-        assert no_start_post is not None
-        self.assertEqual(no_start_post["timestamp"], 0)
+        # Reject bool/non-positive slate times; accept valid epoch fallback
+        # even when liveBroadcastDetails has a pre-epoch sentinel ISO timestamp
+        bad_vd = {"videoId": "up_bad", "title": "Bad", "isUpcoming": True}
+        for bad_ts in (True, 0, -5):
+            bad_html = _make_watch_html(
+                {"playabilityStatus": _slate(bad_ts), "videoDetails": bad_vd}
+            )
+            self.assertIsNone(
+                youtube.extract_youtube_upcoming_post_from_html(bad_html)
+            )
+        slate_html = _make_watch_html(
+            {
+                "playabilityStatus": _slate("1798698600"),
+                "videoDetails": {**bad_vd, "videoId": "up_slate"},
+                "microformat": {
+                    "playerMicroformatRenderer": {
+                        "liveBroadcastDetails": {
+                            "startTimestamp": "0001-01-01T00:00:00Z"
+                        }
+                    }
+                },
+            }
+        )
+        slate_post = youtube.extract_youtube_upcoming_post_from_html(slate_html)
+        assert slate_post is not None
+        self.assertEqual(slate_post["timestamp"], 1798698600)
 
         # Date-only publishDate on regular /post parses deterministically as UTC
         regular_date_post = youtube.extract_youtube_post_from_html(
             no_start_html
         )
-        self.assertIsNotNone(regular_date_post)
         assert regular_date_post is not None
-        # 2026-12-31T00:00:00+00:00 == 1798675200
         self.assertEqual(regular_date_post["timestamp"], 1798675200)
 
 
@@ -798,30 +825,14 @@ class TestYouTubeScraperAsync(unittest.IsolatedAsyncioTestCase):
             posts_404 = await youtube.scrape_youtube_live_streams("missing")
         self.assertEqual(posts_404, [])
 
-        with mock.patch(
-            "aiohttp.ClientSession",
-            return_value=_mock_aiohttp_session(status=503),
+        for err_session in (
+            _mock_aiohttp_session(status=503),
+            _mock_aiohttp_session(side_effect=aiohttp.ClientError("network")),
+            _mock_aiohttp_session(side_effect=TimeoutError("timed out")),
         ):
-            with self.assertRaises(youtube.YouTubeScrapeError):
-                await youtube.scrape_youtube_live_streams("lofigirl")
-
-        with mock.patch(
-            "aiohttp.ClientSession",
-            return_value=_mock_aiohttp_session(
-                side_effect=aiohttp.ClientError("network")
-            ),
-        ):
-            with self.assertRaises(youtube.YouTubeScrapeError):
-                await youtube.scrape_youtube_live_streams("lofigirl")
-
-        with mock.patch(
-            "aiohttp.ClientSession",
-            return_value=_mock_aiohttp_session(
-                side_effect=TimeoutError("timed out")
-            ),
-        ):
-            with self.assertRaises(youtube.YouTubeScrapeError):
-                await youtube.scrape_youtube_live_streams("lofigirl")
+            with mock.patch("aiohttp.ClientSession", return_value=err_session):
+                with self.assertRaises(youtube.YouTubeScrapeError):
+                    await youtube.scrape_youtube_live_streams("lofigirl")
 
     async def test_scrape_youtube_post_by_id_and_dispatch(self) -> None:
         """Verifies single-post scrape and scraper.__init__ dispatch."""
@@ -842,7 +853,6 @@ class TestYouTubeScraperAsync(unittest.IsolatedAsyncioTestCase):
             post = await scraper.scrape_post_by_id(
                 mock.MagicMock(), "vid999", platform=data.Platform.YOUTUBE
             )
-        self.assertIsNotNone(post)
         assert post is not None
         self.assertEqual(post["url"], "https://youtu.be/vid999")
 
@@ -850,8 +860,9 @@ class TestYouTubeScraperAsync(unittest.IsolatedAsyncioTestCase):
             "aiohttp.ClientSession",
             return_value=_mock_aiohttp_session(status=404),
         ):
-            missing = await youtube.scrape_youtube_post_by_id("missing")
-        self.assertIsNone(missing)
+            self.assertIsNone(
+                await youtube.scrape_youtube_post_by_id("missing")
+            )
 
         upcoming_watch_html = _make_watch_html(
             {
@@ -879,7 +890,6 @@ class TestYouTubeScraperAsync(unittest.IsolatedAsyncioTestCase):
             ),
         ):
             up_res = await youtube.scrape_youtube_upcoming_post_by_id("up999")
-        self.assertIsNotNone(up_res)
         assert up_res is not None
         self.assertEqual(up_res["id"], "up999")
         self.assertGreater(up_res["timestamp"], 0)

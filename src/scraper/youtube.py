@@ -467,7 +467,7 @@ def _parse_iso_timestamp(raw: Any) -> int:
         raw: ISO-8601 datetime string or arbitrary value.
 
     Returns:
-        Unix timestamp as an integer, or 0 if unparseable.
+        Positive Unix timestamp integer, or 0 if unparseable or non-positive.
     """
     if not isinstance(raw, str) or not raw.strip():
         return 0
@@ -477,7 +477,62 @@ def _parse_iso_timestamp(raw: Any) -> int:
         return 0
     if parsed.tzinfo is None:
         parsed = parsed.replace(tzinfo=datetime.timezone.utc)
-    return int(parsed.timestamp())
+    ts = int(parsed.timestamp())
+    return ts if ts > 0 else 0
+
+
+def _parse_unix_timestamp(raw: Any) -> int:
+    """Converts a Unix epoch string or integer into a non-negative integer.
+
+    Args:
+        raw: Unix timestamp string, integer, or arbitrary value.
+
+    Returns:
+        Positive Unix timestamp integer, or 0 if invalid or non-positive.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, (int, str)):
+        return 0
+    try:
+        val = int(raw)
+    except ValueError:
+        return 0
+    return val if val > 0 else 0
+
+
+def _extract_watch_timestamp(
+    playability: dict[str, Any],
+    mf: dict[str, Any],
+    *,
+    require_upcoming: bool,
+) -> int:
+    """Extracts the stream or video timestamp from watch-page metadata.
+
+    Prefers liveBroadcastDetails.startTimestamp, falling back to
+    offlineSlate.scheduledStartTime, and finally publishDate when
+    require_upcoming is False.
+
+    Args:
+        playability: The playabilityStatus dictionary.
+        mf: The playerMicroformatRenderer dictionary.
+        require_upcoming: When True, ignores publishDate.
+
+    Returns:
+        Positive Unix timestamp integer, or 0 if unavailable.
+    """
+    lbd = _get_dict(mf, "liveBroadcastDetails")
+    slate = _get_dict(
+        playability,
+        "liveStreamability",
+        "liveStreamabilityRenderer",
+        "offlineSlate",
+        "liveStreamOfflineSlateRenderer",
+    )
+    timestamp = _parse_iso_timestamp(
+        lbd.get("startTimestamp")
+    ) or _parse_unix_timestamp(slate.get("scheduledStartTime"))
+    if timestamp > 0 or require_upcoming:
+        return timestamp
+    return _parse_iso_timestamp(mf.get("publishDate"))
 
 
 def _extract_handle_from_profile_url(profile_url: Any) -> str:
@@ -507,7 +562,8 @@ def _parse_watch_player_response(
     Args:
         html: Raw HTML source of https://www.youtube.com/watch?v=<id>.
         require_upcoming: When True, returns None unless videoDetails marks
-            the stream as upcoming and not yet live.
+            the stream as upcoming (not yet live) with a valid scheduled start
+            timestamp.
 
     Returns:
         A PostDict representing the video/stream, or None if unavailable or
@@ -530,11 +586,15 @@ def _parse_watch_player_response(
         vd.get("isUpcoming") is not True or vd.get("isLive") is True
     ):
         return None
-    resolved_id = str(vd["videoId"])
 
     mf = _get_dict(player, "microformat", "playerMicroformatRenderer")
-    lbd = _get_dict(mf, "liveBroadcastDetails")
+    timestamp = _extract_watch_timestamp(
+        playability, mf, require_upcoming=require_upcoming
+    )
+    if require_upcoming and timestamp <= 0:
+        return None
 
+    resolved_id = str(vd["videoId"])
     username = _extract_handle_from_profile_url(mf.get("ownerProfileUrl"))
     display_name = str(
         vd.get("author") or mf.get("ownerChannelName") or username
@@ -542,12 +602,6 @@ def _parse_watch_player_response(
     title = str(vd.get("title") or "")
     thumb_sources = _get_list(vd, "thumbnail", "thumbnails")
     thumb_url = _pick_best_thumbnail_url(thumb_sources, resolved_id)
-    raw_timestamp = (
-        lbd.get("startTimestamp")
-        if require_upcoming
-        else (lbd.get("startTimestamp") or mf.get("publishDate"))
-    )
-    timestamp = _parse_iso_timestamp(raw_timestamp)
 
     return {
         "id": resolved_id,
