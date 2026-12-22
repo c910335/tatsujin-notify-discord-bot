@@ -32,7 +32,11 @@ class Monitor(commands.Cog):
         self.db = data_store or data.get_data_store()
         self.instagram_cooldown_until: float = 0.0
         self.current_instagram_cooldown: float = float(
-            config.INSTAGRAM_CHECK_INTERVAL_SECONDS
+            config.RATE_LIMIT_COOLDOWN_SECONDS
+        )
+        self.threads_cooldown_until: float = 0.0
+        self.current_threads_cooldown: float = float(
+            config.RATE_LIMIT_COOLDOWN_SECONDS
         )
         self.last_checked_times: dict[tuple[str, str], float] = {}
         self.monitor_loop.start()
@@ -41,7 +45,7 @@ class Monitor(commands.Cog):
         """Stops the heartbeat loop task when the cog is unloaded."""
         self.monitor_loop.cancel()
 
-    @tasks.loop(seconds=config.HEARTBEAT_DELAY_SECONDS)
+    @tasks.loop(seconds=0)
     async def monitor_loop(self) -> None:
         """Background monitoring task to poll public Profiles for updates."""
         print("Heartbeat check started.")
@@ -72,13 +76,16 @@ class Monitor(commands.Cog):
                 )
 
         print("Heartbeat check done.")
-        if config.HEARTBEAT_JITTER_SECONDS > 0:
-            jitter = random.uniform(
+        jitter = (
+            random.uniform(
                 -config.HEARTBEAT_JITTER_SECONDS,
                 config.HEARTBEAT_JITTER_SECONDS,
             )
-            next_interval = max(10.0, config.HEARTBEAT_DELAY_SECONDS + jitter)
-            self.monitor_loop.change_interval(seconds=next_interval)
+            if config.HEARTBEAT_JITTER_SECONDS > 0
+            else 0.0
+        )
+        rest_seconds = max(10.0, config.HEARTBEAT_DELAY_SECONDS + jitter)
+        await asyncio.sleep(rest_seconds)
 
     @monitor_loop.before_loop
     async def before_monitor(self) -> None:
@@ -143,7 +150,7 @@ class Monitor(commands.Cog):
         """
         effective_cooldown = min(
             self.current_instagram_cooldown,
-            float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
+            float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS),
         )
         self.instagram_cooldown_until = time.monotonic() + effective_cooldown
         cooldown_str = utils.format_duration(effective_cooldown)
@@ -155,7 +162,54 @@ class Monitor(commands.Cog):
         print(warning_msg)
         await self.report_error(f"⚠️ {warning_msg}")
         self.current_instagram_cooldown = min(
-            float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
+            float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS),
+            effective_cooldown * 2.0,
+        )
+
+    def _should_skip_threads(self, username: str) -> bool:
+        """Determines if a Threads profile check should be skipped.
+
+        Args:
+            username: The Threads username to check.
+
+        Returns:
+            True if Threads is currently in rate-limit cooldown.
+        """
+        now = time.monotonic()
+        if now < self.threads_cooldown_until:
+            remaining = self.threads_cooldown_until - now
+            rem_str = utils.format_duration(remaining)
+            print(
+                f"[Threads Anti-Bot] Skipping @{username} "
+                f"(rate-limit cooldown, {rem_str} remaining)."
+            )
+            return True
+        return False
+
+    async def _handle_threads_rate_limit(
+        self, username: str, exc: Exception
+    ) -> None:
+        """Handles Threads rate-limiting with exponential backoff.
+
+        Args:
+            username: The profile username that encountered the rate limit.
+            exc: The caught rate limit exception.
+        """
+        effective_cooldown = min(
+            self.current_threads_cooldown,
+            float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS),
+        )
+        self.threads_cooldown_until = time.monotonic() + effective_cooldown
+        cooldown_str = utils.format_duration(effective_cooldown)
+        warning_msg = (
+            f"[Threads Anti-Bot] Rate limit / login wall detected "
+            f"for @{username}: {exc}. Pausing Threads checks for "
+            f"{cooldown_str}."
+        )
+        print(warning_msg)
+        await self.report_error(f"⚠️ {warning_msg}")
+        self.current_threads_cooldown = min(
+            float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS),
             effective_cooldown * 2.0,
         )
 
@@ -337,6 +391,51 @@ class Monitor(commands.Cog):
             )
         await self._sleep_with_jitter()
 
+    def _should_skip_profile(
+        self, username: str, platform: str | data.Platform
+    ) -> bool:
+        """Checks whether a profile poll should be skipped for rate limiting.
+
+        Args:
+            username: The profile username to check.
+            platform: Social platform string or enum.
+
+        Returns:
+            True if the profile should be skipped during this heartbeat.
+        """
+        if platform == data.Platform.INSTAGRAM:
+            return self._should_skip_instagram(username)
+        return self._should_skip_threads(username)
+
+    async def _handle_rate_limit(
+        self, username: str, exc: scraper.RateLimitError
+    ) -> None:
+        """Dispatches a platform rate-limit exception to its backoff handler.
+
+        Args:
+            username: The profile username that encountered the rate limit.
+            exc: The caught RateLimitError subclass instance.
+        """
+        if isinstance(exc, scraper.InstagramRateLimitError):
+            await self._handle_instagram_rate_limit(username, exc)
+        else:
+            await self._handle_threads_rate_limit(username, exc)
+
+    def _reset_rate_limit_cooldown(self, platform: str | data.Platform) -> None:
+        """Resets exponential backoff to base cooldown after a non-empty fetch.
+
+        Args:
+            platform: Social platform string or enum.
+        """
+        if platform == data.Platform.INSTAGRAM:
+            self.current_instagram_cooldown = float(
+                config.RATE_LIMIT_COOLDOWN_SECONDS
+            )
+        else:
+            self.current_threads_cooldown = float(
+                config.RATE_LIMIT_COOLDOWN_SECONDS
+            )
+
     async def _check_profile(
         self,
         username: str,
@@ -353,9 +452,7 @@ class Monitor(commands.Cog):
             await self._check_youtube_profile(username)
             return
 
-        if platform == data.Platform.INSTAGRAM and self._should_skip_instagram(
-            username
-        ):
+        if self._should_skip_profile(username, platform):
             return
 
         print(
@@ -366,8 +463,8 @@ class Monitor(commands.Cog):
             posts: list[data.PostDict] = await scraper.scrape_user_posts(
                 self.bot.browser, username, platform=platform
             )
-        except scraper.InstagramRateLimitError as e:
-            await self._handle_instagram_rate_limit(username, e)
+        except scraper.RateLimitError as e:
+            await self._handle_rate_limit(username, e)
             return
 
         if not posts:
@@ -375,10 +472,7 @@ class Monitor(commands.Cog):
             await self._sleep_with_jitter()
             return
 
-        if platform == data.Platform.INSTAGRAM:
-            self.current_instagram_cooldown = float(
-                config.INSTAGRAM_CHECK_INTERVAL_SECONDS
-            )
+        self._reset_rate_limit_cooldown(platform)
 
         if not self.db.get_subscriptions_for_user(username, platform=platform):
             await self._sleep_with_jitter()

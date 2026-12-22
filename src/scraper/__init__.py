@@ -4,6 +4,7 @@ import browser
 import data
 from scraper import common, instagram, threads, youtube
 from scraper.common import (
+    RateLimitError,
     dismiss_login_modal,
     extract_json_scripts,
     extract_media,
@@ -22,6 +23,7 @@ from scraper.instagram import (
     scrape_instagram_user_posts,
 )
 from scraper.threads import (
+    ThreadsRateLimitError,
     extract_threads_posts_from_html,
     scrape_threads_post_by_id,
     scrape_threads_user_posts,
@@ -60,6 +62,7 @@ async def scrape_user_posts(
         A list of scraped post dictionaries belonging to the user.
 
     Raises:
+        ThreadsRateLimitError: If Threads returns HTTP 429 or login wall.
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
         YouTubeScrapeError: If YouTube HTTP fetching or parsing fails.
     """
@@ -89,6 +92,7 @@ async def scrape_post_by_id(
         The scraped post dictionary, or None if not found.
 
     Raises:
+        ThreadsRateLimitError: If Threads returns HTTP 429 or login wall.
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
         YouTubeScrapeError: If YouTube HTTP fetching fails.
     """
@@ -105,6 +109,8 @@ __all__ = [
     "threads",
     "instagram",
     "youtube",
+    "RateLimitError",
+    "ThreadsRateLimitError",
     "InstagramRateLimitError",
     "YouTubeScrapeError",
     "find_key_in_dict",

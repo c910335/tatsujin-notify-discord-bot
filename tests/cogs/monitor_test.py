@@ -375,10 +375,10 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
             mock_report.assert_called_once()
             self.assertIn("Rate limit", mock_report.call_args[0][0])
-            self.assertIn("20m", mock_report.call_args[0][0])
+            self.assertIn("15m", mock_report.call_args[0][0])
             self.assertGreater(self.monitor_cog.instagram_cooldown_until, 0)
             self.assertEqual(
-                self.monitor_cog.current_instagram_cooldown, 2400.0
+                self.monitor_cog.current_instagram_cooldown, 1800.0
             )
 
             # Subsequent Instagram check during cooldown skips scraper entirely
@@ -388,7 +388,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 )
                 mock_scrape_after.assert_not_called()
 
-            # Second rate limit doubles cooldown to 40m
+            # Second rate limit doubles cooldown to 30m
             self.monitor_cog.instagram_cooldown_until = 0.0
             self.monitor_cog.last_checked_times.clear()
             mock_report.reset_mock()
@@ -402,14 +402,14 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                     "nasa", platform="instagram"
                 )
             mock_report.assert_called_once()
-            self.assertIn("40m", mock_report.call_args[0][0])
+            self.assertIn("30m", mock_report.call_args[0][0])
             self.assertEqual(
-                self.monitor_cog.current_instagram_cooldown, 4800.0
+                self.monitor_cog.current_instagram_cooldown, 3600.0
             )
 
-            # Cooldown caps at INSTAGRAM_MAX_COOLDOWN_SECONDS
+            # Cooldown caps at RATE_LIMIT_MAX_COOLDOWN_SECONDS
             self.monitor_cog.current_instagram_cooldown = (
-                float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS) - 100.0
+                float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS) - 100.0
             )
             self.monitor_cog.instagram_cooldown_until = 0.0
             self.monitor_cog.last_checked_times.clear()
@@ -424,7 +424,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertEqual(
                 self.monitor_cog.current_instagram_cooldown,
-                float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
+                float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS),
             )
 
             # Empty Instagram scrape does NOT reset backoff
@@ -439,7 +439,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 mock_empty.assert_called_once()
                 self.assertEqual(
                     self.monitor_cog.current_instagram_cooldown,
-                    float(config.INSTAGRAM_MAX_COOLDOWN_SECONDS),
+                    float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS),
                 )
 
             # Successful non-empty Instagram scrape resets cooldown to base
@@ -464,7 +464,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 mock_success.assert_called_once()
                 self.assertEqual(
                     self.monitor_cog.current_instagram_cooldown,
-                    float(config.INSTAGRAM_CHECK_INTERVAL_SECONDS),
+                    float(config.RATE_LIMIT_COOLDOWN_SECONDS),
                 )
 
             # Threads check is NOT blocked by Instagram cooldown
@@ -545,37 +545,37 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 mock_sleep.assert_called_once_with(config.CHECK_DELAY_SECONDS)
 
     async def test_monitor_loop_heartbeat_jitter(self) -> None:
-        """Verifies monitor_loop applies jitter to change_interval."""
-        with mock.patch.object(
-            self.monitor_cog.monitor_loop, "change_interval"
-        ) as mock_change:
+        """Verifies monitor_loop sleeps fixed-delay rest_seconds with jitter."""
+        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock) as sleep:
             with mock.patch.object(
                 self.monitor_cog, "before_monitor", return_value=None
             ):
                 await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
-            mock_change.assert_called_once()
-            call_sec = mock_change.call_args[1]["seconds"]
+            sleep.assert_awaited_once()
+            rest_sec = sleep.call_args[0][0]
             self.assertGreaterEqual(
-                call_sec,
+                rest_sec,
                 config.HEARTBEAT_DELAY_SECONDS
                 - config.HEARTBEAT_JITTER_SECONDS,
             )
             self.assertLessEqual(
-                call_sec,
+                rest_sec,
                 config.HEARTBEAT_DELAY_SECONDS
                 + config.HEARTBEAT_JITTER_SECONDS,
             )
 
-        # Zero jitter case
+        # Zero jitter sleeps the full HEARTBEAT_DELAY_SECONDS after completion
         with mock.patch.object(config, "HEARTBEAT_JITTER_SECONDS", 0.0):
-            with mock.patch.object(
-                self.monitor_cog.monitor_loop, "change_interval"
-            ) as mock_change:
+            with mock.patch(
+                "asyncio.sleep", new_callable=mock.AsyncMock
+            ) as sleep:
                 with mock.patch.object(
                     self.monitor_cog, "before_monitor", return_value=None
                 ):
                     await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
-                mock_change.assert_not_called()
+                sleep.assert_awaited_once_with(
+                    float(config.HEARTBEAT_DELAY_SECONDS)
+                )
 
     async def test_monitor_instagram_check_interval(self) -> None:
         """Verifies Instagram checks respect check interval seconds."""

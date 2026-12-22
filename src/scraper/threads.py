@@ -2,12 +2,68 @@
 
 import json
 from typing import Any
+from urllib import parse
 
 from playwright import async_api
 
 import browser
 import data
 from scraper import common
+
+
+class ThreadsRateLimitError(common.RateLimitError):
+    """Raised when Threads blocks via HTTP 429 or login redirect."""
+
+    platform_name: str = "Threads"
+
+
+def _is_threads_login_redirect(page_url: Any) -> bool:
+    """Checks whether a Threads page URL redirected to a login wall.
+
+    Args:
+        page_url: The current Playwright page URL string.
+
+    Returns:
+        True if the URL path points to a Threads login route.
+    """
+    if not isinstance(page_url, str) or not page_url:
+        return False
+    path = parse.urlparse(page_url).path.rstrip("/").lower()
+    return path in {"/login", "/accounts/login"}
+
+
+def _handle_threads_login_redirect(page_url: Any, source_url: str) -> bool:
+    """Handles a Threads login redirect, raising only on rate-limit walls.
+
+    Plain `/login/?next=...` redirects occur for banned, private, or
+    nonexistent accounts and return True so the caller skips without
+    triggering global backoff. Redirects containing `is_from_rle` raise
+    ThreadsRateLimitError.
+
+    Args:
+        page_url: Current Playwright page URL.
+        source_url: Originally requested Threads URL for diagnostics.
+
+    Returns:
+        True if redirected to a non-rate-limit login page, False otherwise.
+
+    Raises:
+        ThreadsRateLimitError: If the login redirect carries `is_from_rle`.
+    """
+    if not _is_threads_login_redirect(page_url):
+        return False
+    query_params = parse.parse_qs(
+        parse.urlparse(page_url).query, keep_blank_values=True
+    )
+    if any(k.lower() == "is_from_rle" for k in query_params):
+        raise ThreadsRateLimitError(
+            f"Threads redirected to rate-limit login wall: {page_url}"
+        )
+    print(
+        f"[Threads Scraper] Redirected to login for {source_url} "
+        "(account may be private, suspended, or unavailable)."
+    )
+    return True
 
 
 def _parse_post(post_data: dict[str, Any]) -> data.PostDict | None:
@@ -155,14 +211,26 @@ async def _scrape_threads_page_and_extract_posts(
 
     Returns:
         A list of parsed post dictionaries from the page.
+
+    Raises:
+        ThreadsRateLimitError: If Threads returns HTTP 429 or a rate-limit
+            login redirect (is_from_rle).
     """
-    async with common.open_page(browser_inst, url) as page:
+    async with common.open_page(
+        browser_inst, url, rate_limit_error=ThreadsRateLimitError
+    ) as page:
         if page is None:
+            return []
+
+        if _handle_threads_login_redirect(page.url, url):
             return []
 
         await common.wait_for_posts(page)
         await common.dismiss_login_modal(page)
-        return await _extract_posts_with_retry(page)
+        posts = await _extract_posts_with_retry(page)
+        if not posts and _handle_threads_login_redirect(page.url, url):
+            return []
+        return posts
 
 
 async def scrape_threads_user_posts(
@@ -177,6 +245,10 @@ async def scrape_threads_user_posts(
 
     Returns:
         A list of scraped post dictionaries belonging to the user.
+
+    Raises:
+        ThreadsRateLimitError: If Threads returns HTTP 429 or redirects to a
+            login wall.
     """
     url = f"https://www.threads.com/@{username}"
     posts = await _scrape_threads_page_and_extract_posts(browser_inst, url)
@@ -201,6 +273,10 @@ async def scrape_threads_post_by_id(
 
     Returns:
         The scraped post dictionary, or None if not found.
+
+    Raises:
+        ThreadsRateLimitError: If Threads returns HTTP 429 or redirects to a
+            login wall.
     """
     url = f"https://www.threads.com/post/{post_id}"
     posts = await _scrape_threads_page_and_extract_posts(browser_inst, url)

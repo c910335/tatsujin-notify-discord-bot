@@ -8,8 +8,10 @@ import data
 from scraper import common
 
 
-class InstagramRateLimitError(Exception):
+class InstagramRateLimitError(common.RateLimitError):
     """Raised when Instagram blocks via rate limit or login redirect."""
+
+    platform_name: str = "Instagram"
 
 
 def _decode_instagram_timestamp(pk: int | str | None) -> int:
@@ -321,7 +323,9 @@ async def _scrape_instagram_page_and_extract_posts(
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
     """
-    async with common.open_page(browser_inst, url) as page:
+    async with common.open_page(
+        browser_inst, url, rate_limit_error=InstagramRateLimitError
+    ) as page:
         if page is None:
             return []
 
@@ -372,7 +376,9 @@ async def _scrape_instagram_post_page(
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
     """
-    async with common.open_page(browser_inst, url) as page:
+    async with common.open_page(
+        browser_inst, url, rate_limit_error=InstagramRateLimitError
+    ) as page:
         if page is None:
             return None
 

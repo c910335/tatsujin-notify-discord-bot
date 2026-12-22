@@ -33,8 +33,9 @@ class ConfigTest(unittest.TestCase):
             os.environ["TNDB_ADMIN_CHANNEL_ID"] = "987654"
             os.environ["TNDB_HEARTBEAT_JITTER_SECONDS"] = "45.5"
             os.environ["TNDB_CHECK_JITTER_SECONDS"] = "4.0"
-            os.environ["TNDB_INSTAGRAM_MAX_COOLDOWN_SECONDS"] = "86400"
             os.environ["TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS"] = "900"
+            os.environ["TNDB_RATE_LIMIT_COOLDOWN_SECONDS"] = "600"
+            os.environ["TNDB_RATE_LIMIT_MAX_COOLDOWN_SECONDS"] = "86400"
             return True
 
         with mock.patch("dotenv.load_dotenv", side_effect=mock_load_dotenv):
@@ -51,15 +52,17 @@ class ConfigTest(unittest.TestCase):
                 self.assertEqual(config.ADMIN_CHANNEL_ID, 987654)
                 self.assertEqual(config.HEARTBEAT_JITTER_SECONDS, 45.5)
                 self.assertEqual(config.CHECK_JITTER_SECONDS, 4.0)
-                self.assertEqual(config.INSTAGRAM_MAX_COOLDOWN_SECONDS, 86400)
                 self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 900)
+                self.assertEqual(config.RATE_LIMIT_COOLDOWN_SECONDS, 600)
+                self.assertEqual(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS, 86400)
 
     def test_default_values(self) -> None:
         """Verifies default values when environment variables are not set."""
         with mock.patch.dict(os.environ, {}, clear=True):
             importlib.reload(config)
-            self.assertEqual(config.INSTAGRAM_MAX_COOLDOWN_SECONDS, 43200)
             self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 1200)
+            self.assertEqual(config.RATE_LIMIT_COOLDOWN_SECONDS, 900)
+            self.assertEqual(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS, 43200)
 
     def test_blank_and_clamped_env_values(self) -> None:
         """Verifies blank values fall back and unsafe values are clamped."""
@@ -70,7 +73,8 @@ class ConfigTest(unittest.TestCase):
             "TNDB_CHECK_DELAY_SECONDS": "-1",
             "TNDB_CHECK_JITTER_SECONDS": "",
             "TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS": "0",
-            "TNDB_INSTAGRAM_MAX_COOLDOWN_SECONDS": "-10",
+            "TNDB_RATE_LIMIT_COOLDOWN_SECONDS": "0",
+            "TNDB_RATE_LIMIT_MAX_COOLDOWN_SECONDS": "-10",
         }
         with mock.patch.dict(os.environ, env, clear=True):
             importlib.reload(config)
@@ -80,7 +84,8 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config.CHECK_DELAY_SECONDS, 0.0)
             self.assertEqual(config.CHECK_JITTER_SECONDS, 2.5)
             self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 1)
-            self.assertEqual(config.INSTAGRAM_MAX_COOLDOWN_SECONDS, 1)
+            self.assertEqual(config.RATE_LIMIT_COOLDOWN_SECONDS, 1)
+            self.assertEqual(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS, 1)
 
     def test_unbounded_env_parsers(self) -> None:
         """Verifies _get_int_env and _get_float_env without min_value."""

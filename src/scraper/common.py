@@ -12,6 +12,12 @@ import browser
 import data
 
 
+class RateLimitError(Exception):
+    """Raised when a target platform blocks via HTTP 429 or login wall."""
+
+    platform_name: str = "Platform"
+
+
 def find_key_in_dict(obj: Any, target_key: str) -> list[Any]:
     """Recursively finds all values associated with a target key in a dict/list.
 
@@ -181,16 +187,23 @@ async def dismiss_login_modal(page: async_api.Page) -> None:
 
 @contextlib.asynccontextmanager
 async def open_page(
-    browser_inst: browser.Browser, url: str
+    browser_inst: browser.Browser,
+    url: str,
+    *,
+    rate_limit_error: type[RateLimitError] = RateLimitError,
 ) -> AsyncIterator[async_api.Page | None]:
     """Borrows a context, creates a page, and navigates to the given URL.
 
     Args:
         browser_inst: The shared Browser instance.
         url: The destination URL to navigate to.
+        rate_limit_error: Exception class to raise on HTTP 429 responses.
 
     Yields:
         The loaded Page instance, or None if navigation failed.
+
+    Raises:
+        RateLimitError: (or rate_limit_error subclass) on HTTP 429 responses.
     """
     async with await browser_inst.new_context() as context:
         page = await context.new_page()
@@ -200,6 +213,8 @@ async def open_page(
             )
             if nav_res is None:
                 yield None
+            elif getattr(nav_res, "status", None) == 429:
+                raise rate_limit_error(f"HTTP 429 Too Many Requests for {url}")
             else:
                 yield page
                 # Persist storage state only after a successful scrape

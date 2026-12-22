@@ -765,11 +765,11 @@ class Commands(commands.Cog):
             )
             return
 
+        actual_platform = target_sub.get("platform", data.Platform.THREADS)
         try:
             post = await _fetch_test_user_post(
                 self.bot.browser, clean_username, target_sub
             )
-            actual_platform = target_sub.get("platform", data.Platform.THREADS)
             if not post:
                 if actual_platform == data.Platform.YOUTUBE:
                     empty_msg = f"No streams found for @{clean_username}."
@@ -794,10 +794,11 @@ class Commands(commands.Cog):
             await _send_post_notification(
                 interaction, target_sub, post, display_name, silent
             )
-        except scraper.InstagramRateLimitError:
+        except scraper.RateLimitError as exc:
             await interaction.followup.send(
-                f"Failed to fetch test post for @{clean_username}: Instagram "
-                "is currently rate-limiting access. Please try again later.",
+                f"Failed to fetch test post for @{clean_username}: "
+                f"{exc.platform_name} is currently rate-limiting access. "
+                "Please try again later.",
                 ephemeral=silent,
             )
         except Exception:  # pylint: disable=broad-except
@@ -941,9 +942,9 @@ class Commands(commands.Cog):
             await _send_post_notification(
                 interaction, sub, post, display_name or username, silent
             )
-        except scraper.InstagramRateLimitError:
+        except scraper.RateLimitError as exc:
             await interaction.followup.send(
-                f"Failed to fetch post {post_id}: Instagram "
+                f"Failed to fetch post {post_id}: {exc.platform_name} "
                 "is currently rate-limiting access. Please try again later.",
                 ephemeral=silent,
             )

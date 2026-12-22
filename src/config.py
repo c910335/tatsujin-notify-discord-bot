@@ -74,15 +74,19 @@ CHECK_JITTER_SECONDS = _get_float_env(
     "TNDB_CHECK_JITTER_SECONDS", 2.5, min_value=0.0
 )
 
-# Check interval for Instagram profiles (in seconds) to avoid rate limits;
-# also serves as the base cooldown duration for exponential backoff.
+# Minimum check interval for Instagram profiles (in seconds)
 INSTAGRAM_CHECK_INTERVAL_SECONDS = _get_int_env(
     "TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS", 1200, min_value=1
 )
 
-# Maximum cooldown cap for exponential backoff on Instagram rate limits
-INSTAGRAM_MAX_COOLDOWN_SECONDS = _get_int_env(
-    "TNDB_INSTAGRAM_MAX_COOLDOWN_SECONDS", 43200, min_value=1
+# Base cooldown duration for exponential backoff on rate limits (in seconds)
+RATE_LIMIT_COOLDOWN_SECONDS = _get_int_env(
+    "TNDB_RATE_LIMIT_COOLDOWN_SECONDS", 900, min_value=1
+)
+
+# Maximum cooldown cap for exponential backoff on rate limits (in seconds)
+RATE_LIMIT_MAX_COOLDOWN_SECONDS = _get_int_env(
+    "TNDB_RATE_LIMIT_MAX_COOLDOWN_SECONDS", 43200, min_value=1
 )
 
 # Predefined message templates offered as autocomplete choices for /subscribe
