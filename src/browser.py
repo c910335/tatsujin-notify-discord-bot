@@ -99,6 +99,7 @@ class Browser:
         self._storage_state_path = storage_state_path
         self._start_lock = asyncio.Lock()
         self._state_lock = asyncio.Lock()
+        self.page_lock = asyncio.Lock()
 
     def _is_browser_connected(self) -> bool:
         """Returns True if the underlying Playwright browser is active.

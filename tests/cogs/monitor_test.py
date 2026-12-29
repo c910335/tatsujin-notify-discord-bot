@@ -2,6 +2,7 @@
 
 # pylint: disable=protected-access,duplicate-code
 
+import asyncio
 import os
 import tempfile
 import time
@@ -11,6 +12,7 @@ from unittest import mock
 import discord
 from discord.ext import commands
 
+import browser
 import config
 import data
 import scraper
@@ -46,6 +48,7 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 os.path.join(self.test_dir, "test_monitor_display_names.json"),
             )
         )
+        self._real_sleep = asyncio.sleep
         self.enterContext(
             mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)
         )
@@ -141,8 +144,8 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                     self.monitor_cog, "before_monitor"
                 ) as mock_before:
                     mock_before.return_value = None
-                    # Run the loop function directly
-                    await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
+                    # Run the Threads loop function directly
+                    await self.monitor_cog.threads_loop.coro(self.monitor_cog)
 
         mock_report.assert_called_once()
         self.assertIn("Error scraping @c910335", mock_report.call_args[0][0])
@@ -263,10 +266,14 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         mock_bot.add_cog.assert_called_once()
 
     async def test_cog_unload(self) -> None:
-        """Verifies cog_unload cancels the monitor loop."""
-        self.monitor_cog.monitor_loop = mock.MagicMock()
+        """Verifies cog_unload cancels all per-platform monitor loops."""
+        self.monitor_cog.threads_loop = mock.MagicMock()
+        self.monitor_cog.instagram_loop = mock.MagicMock()
+        self.monitor_cog.youtube_loop = mock.MagicMock()
         await self.monitor_cog.cog_unload()
-        self.monitor_cog.monitor_loop.cancel.assert_called_once()
+        self.monitor_cog.threads_loop.cancel.assert_called_once()
+        self.monitor_cog.instagram_loop.cancel.assert_called_once()
+        self.monitor_cog.youtube_loop.cancel.assert_called_once()
 
     async def test_monitor_check_profile_instagram_media_enrichment(
         self,
@@ -342,25 +349,36 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         )
 
     async def test_monitor_loop_iterates_all_platforms(self) -> None:
-        """Verifies monitor_loop iterates over all unique targets."""
+        """Verifies each platform loop iterates only its own targets."""
         self.db.add_subscription(
             "threads_user", 111, 222, "msg", "", False, platform="threads"
         )
         self.db.add_subscription(
             "ig_user", 111, 222, "msg", "", False, platform="instagram"
         )
+        self.db.add_subscription(
+            "yt_user", 111, 222, "msg", "", False, platform="youtube"
+        )
 
         with mock.patch.object(
             self.monitor_cog, "_check_profile"
         ) as mock_check:
-            with mock.patch.object(
-                self.monitor_cog, "before_monitor", return_value=None
-            ):
-                await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
+            await self.monitor_cog.threads_loop.coro(self.monitor_cog)
+            mock_check.assert_called_once_with(
+                "threads_user", platform=data.Platform.THREADS
+            )
 
-        self.assertEqual(mock_check.call_count, 2)
-        mock_check.assert_any_call("threads_user", platform="threads")
-        mock_check.assert_any_call("ig_user", platform="instagram")
+            mock_check.reset_mock()
+            await self.monitor_cog.instagram_loop.coro(self.monitor_cog)
+            mock_check.assert_called_once_with(
+                "ig_user", platform=data.Platform.INSTAGRAM
+            )
+
+            mock_check.reset_mock()
+            await self.monitor_cog.youtube_loop.coro(self.monitor_cog)
+            mock_check.assert_called_once_with(
+                "yt_user", platform=data.Platform.YOUTUBE
+            )
 
     async def test_monitor_instagram_rate_limit_cooldown(self) -> None:
         """Verifies Instagram rate limit activates cooldown and skips checks."""
@@ -390,7 +408,6 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
             # Second rate limit doubles cooldown to 30m
             self.monitor_cog.instagram_cooldown_until = 0.0
-            self.monitor_cog.last_checked_times.clear()
             mock_report.reset_mock()
             with mock.patch(
                 "scraper.scrape_user_posts",
@@ -412,7 +429,6 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 float(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS) - 100.0
             )
             self.monitor_cog.instagram_cooldown_until = 0.0
-            self.monitor_cog.last_checked_times.clear()
             with mock.patch(
                 "scraper.scrape_user_posts",
                 side_effect=scraper.InstagramRateLimitError(
@@ -429,7 +445,6 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
             # Empty Instagram scrape does NOT reset backoff
             self.monitor_cog.instagram_cooldown_until = 0.0
-            self.monitor_cog.last_checked_times.clear()
             with mock.patch(
                 "scraper.scrape_user_posts", return_value=[]
             ) as mock_empty:
@@ -444,7 +459,6 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
             # Successful non-empty Instagram scrape resets cooldown to base
             self.monitor_cog.instagram_cooldown_until = 0.0
-            self.monitor_cog.last_checked_times.clear()
             sample_post: data.PostDict = {
                 "id": "ig_ok_1",
                 "code": "OK1",
@@ -545,88 +559,168 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
                 mock_sleep.assert_called_once_with(config.CHECK_DELAY_SECONDS)
 
     async def test_monitor_loop_heartbeat_jitter(self) -> None:
-        """Verifies monitor_loop sleeps fixed-delay rest_seconds with jitter."""
-        with mock.patch("asyncio.sleep", new_callable=mock.AsyncMock) as sleep:
-            with mock.patch.object(
-                self.monitor_cog, "before_monitor", return_value=None
-            ):
-                await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
-            sleep.assert_awaited_once()
-            rest_sec = sleep.call_args[0][0]
-            self.assertGreaterEqual(
-                rest_sec,
-                config.HEARTBEAT_DELAY_SECONDS
-                - config.HEARTBEAT_JITTER_SECONDS,
-            )
-            self.assertLessEqual(
-                rest_sec,
-                config.HEARTBEAT_DELAY_SECONDS
-                + config.HEARTBEAT_JITTER_SECONDS,
-            )
-
-        # Zero jitter sleeps the full HEARTBEAT_DELAY_SECONDS after completion
-        with mock.patch.object(config, "HEARTBEAT_JITTER_SECONDS", 0.0):
+        """Verifies per-platform loops sleep fixed-delay rest or cooldown."""
+        for loop_obj, expected_base, expected_jitter in (
+            (
+                self.monitor_cog.threads_loop,
+                float(config.THREADS_HEARTBEAT_DELAY_SECONDS),
+                config.HEARTBEAT_JITTER_SECONDS,
+            ),
+            (
+                self.monitor_cog.instagram_loop,
+                float(config.INSTAGRAM_HEARTBEAT_DELAY_SECONDS),
+                config.HEARTBEAT_JITTER_SECONDS,
+            ),
+            (
+                self.monitor_cog.youtube_loop,
+                float(config.YOUTUBE_HEARTBEAT_DELAY_SECONDS),
+                min(
+                    config.HEARTBEAT_JITTER_SECONDS,
+                    float(config.YOUTUBE_HEARTBEAT_DELAY_SECONDS) / 4.0,
+                ),
+            ),
+        ):
             with mock.patch(
                 "asyncio.sleep", new_callable=mock.AsyncMock
             ) as sleep:
-                with mock.patch.object(
-                    self.monitor_cog, "before_monitor", return_value=None
-                ):
-                    await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
-                sleep.assert_awaited_once_with(
-                    float(config.HEARTBEAT_DELAY_SECONDS)
+                await loop_obj.coro(self.monitor_cog)
+                sleep.assert_awaited_once()
+                rest_sec = sleep.call_args[0][0]
+                self.assertGreaterEqual(
+                    rest_sec, expected_base - expected_jitter
                 )
+                self.assertLessEqual(rest_sec, expected_base + expected_jitter)
 
-    async def test_monitor_instagram_check_interval(self) -> None:
-        """Verifies Instagram checks respect check interval seconds."""
-        with mock.patch(
-            "scraper.scrape_user_posts", return_value=[]
-        ) as mock_scrape:
-            # 1. First check executes and records last_checked_time
-            await self.monitor_cog._check_profile("nasa", platform="instagram")
-            self.assertEqual(mock_scrape.call_count, 1)
-            self.assertIn(
-                ("nasa", "instagram"), self.monitor_cog.last_checked_times
+            with mock.patch.object(config, "HEARTBEAT_JITTER_SECONDS", 0.0):
+                with mock.patch(
+                    "asyncio.sleep", new_callable=mock.AsyncMock
+                ) as sleep:
+                    await loop_obj.coro(self.monitor_cog)
+                    sleep.assert_awaited_once_with(expected_base)
+
+        # Active cooldown at cycle start sleeps remaining cooldown without logs
+        self.db.add_subscription("t1", 111, 222, "m", "", False)
+        self.db.add_subscription("t2", 111, 222, "m", "", False)
+        self.monitor_cog.threads_cooldown_until = time.monotonic() + 600.0
+        with (
+            mock.patch.object(self.monitor_cog, "_check_profile") as mock_check,
+            mock.patch("asyncio.sleep", new_callable=mock.AsyncMock) as sleep,
+            mock.patch("builtins.print") as mock_print,
+        ):
+            await self.monitor_cog.threads_loop.coro(self.monitor_cog)
+        mock_check.assert_not_called()
+        mock_print.assert_not_called()
+        sleep.assert_awaited_once()
+        self.assertGreater(sleep.call_args[0][0], 590.0)
+
+        # Mid-cycle Instagram rate limit breaks remaining targets and sleeps
+        # max(rest, cooldown): 1st hit (900s < 1200s) keeps normal ~1200s rest;
+        # 2nd hit (1800s > 1200s) sleeps ~1800s.
+        self.db.add_subscription(
+            "ig1", 111, 222, "m", "", False, platform="instagram"
+        )
+        self.db.add_subscription(
+            "ig2", 111, 222, "m", "", False, platform="instagram"
+        )
+        with (
+            mock.patch(
+                "scraper.scrape_user_posts",
+                side_effect=scraper.InstagramRateLimitError("limit"),
+            ) as mock_scrape,
+            mock.patch.object(self.monitor_cog, "report_error"),
+            mock.patch("asyncio.sleep", new_callable=mock.AsyncMock) as sleep,
+        ):
+            await self.monitor_cog.instagram_loop.coro(self.monitor_cog)
+            mock_scrape.assert_called_once_with(
+                self.mock_bot.browser, "ig1", platform=data.Platform.INSTAGRAM
+            )
+            self.assertGreaterEqual(
+                sleep.call_args[0][0],
+                config.INSTAGRAM_HEARTBEAT_DELAY_SECONDS
+                - config.HEARTBEAT_JITTER_SECONDS,
             )
 
-            # 2. Immediate second check skips scraper due to interval
-            await self.monitor_cog._check_profile("nasa", platform="instagram")
-            self.assertEqual(mock_scrape.call_count, 1)
+            self.monitor_cog.instagram_cooldown_until = 0.0
+            mock_scrape.reset_mock()
+            sleep.reset_mock()
+            await self.monitor_cog.instagram_loop.coro(self.monitor_cog)
+            mock_scrape.assert_called_once()
+            self.assertGreater(sleep.call_args[0][0], 1790.0)
 
-            # 3. Check after interval elapses executes scraper again
-            future_time = (
-                time.monotonic() + config.INSTAGRAM_CHECK_INTERVAL_SECONDS + 10
+    async def test_playwright_lock_serializes_meta_not_youtube(self) -> None:
+        """Verifies Browser.page_lock serializes Meta without blocking YT."""
+        events: list[str] = []
+        entered_threads = asyncio.Event()
+        release_threads = asyncio.Event()
+
+        real_browser = browser.Browser(
+            storage_state_path=os.path.join(self.test_dir, "state.json")
+        )
+        mock_page = mock.MagicMock()
+        mock_page.goto = mock.AsyncMock(return_value=mock.MagicMock(status=200))
+        mock_page.close = mock.AsyncMock()
+        mock_ctx = mock.MagicMock()
+        mock_ctx.__aenter__ = mock.AsyncMock(return_value=mock_ctx)
+        mock_ctx.__aexit__ = mock.AsyncMock(return_value=None)
+        mock_ctx.new_page = mock.AsyncMock(return_value=mock_page)
+        mock_ctx.storage_state = mock.AsyncMock(return_value={})
+        real_browser.new_context = mock.AsyncMock(return_value=mock_ctx)
+        self.mock_bot.browser = real_browser
+
+        async def _fake_scrape(
+            browser_inst: browser.Browser,
+            username: str,
+            platform: str = "threads",
+        ) -> list[data.PostDict]:
+            async with scraper.open_page(browser_inst, f"https://{platform}"):
+                events.append(f"start:{platform}:{username}")
+                if platform == "threads":
+                    entered_threads.set()
+                    await release_threads.wait()
+                events.append(f"end:{platform}:{username}")
+            return []
+
+        async def _fake_yt(_username: str) -> dict[str, list[data.PostDict]]:
+            await self._real_sleep(0)
+            events.append("yt:ran")
+            return {"live": [], "scheduled": [], "ended": []}
+
+        with (
+            mock.patch("scraper.scrape_user_posts", side_effect=_fake_scrape),
+            mock.patch("scraper.scrape_youtube_streams", side_effect=_fake_yt),
+        ):
+            t_task = asyncio.create_task(
+                self.monitor_cog._check_profile("u1", platform="threads")
             )
-            with mock.patch("time.monotonic", return_value=future_time):
-                await self.monitor_cog._check_profile(
-                    "nasa", platform="instagram"
-                )
-                self.assertEqual(mock_scrape.call_count, 2)
+            await entered_threads.wait()
+            ig_task = asyncio.create_task(
+                self.monitor_cog._check_profile("nasa", platform="instagram")
+            )
+            await self._real_sleep(0)
+            self.assertTrue(real_browser.page_lock.locked())
+            # YouTube runs immediately even while Threads holds page_lock
+            await self.monitor_cog._check_profile("yt1", platform="youtube")
+            self.assertIn("yt:ran", events)
+            self.assertNotIn("start:instagram:nasa", events)
+            release_threads.set()
+            await asyncio.gather(t_task, ig_task)
+        self.assertLess(
+            events.index("end:threads:u1"),
+            events.index("start:instagram:nasa"),
+        )
 
     async def test_monitor_toctou_unsubscribe_and_pruning(self) -> None:
-        """Verifies unsubscribe race safety, stale pruning, and error cap."""
-        # Stale Instagram last_checked_times pruned by monitor_loop
-        self.monitor_cog.last_checked_times[("stale_ig", "instagram")] = 1.0
+        """Verifies unsubscribe race safety and error truncation."""
         self.db.add_subscription(
             "active_ig", 111, 222, "msg", "", False, platform="instagram"
         )
-        self.monitor_cog.last_checked_times[("active_ig", "instagram")] = 1.0
         with mock.patch.object(
             self.monitor_cog, "_check_profile", side_effect=Exception("Boom")
         ):
             with mock.patch.object(
                 self.monitor_cog, "report_error"
             ) as mock_report:
-                with mock.patch.object(
-                    self.monitor_cog, "before_monitor", return_value=None
-                ):
-                    await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
-        self.assertNotIn(
-            ("stale_ig", "instagram"), self.monitor_cog.last_checked_times
-        )
-        self.assertIn(
-            ("active_ig", "instagram"), self.monitor_cog.last_checked_times
-        )
+                await self.monitor_cog.instagram_loop.coro(self.monitor_cog)
         self.assertIn(
             "Error scraping Instagram @active_ig",
             mock_report.call_args[0][0],
@@ -660,7 +754,6 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
             self.db.remove_subscription("nasa", 111, platform="instagram")
             return None
 
-        self.monitor_cog.last_checked_times.clear()
         with mock.patch(
             "scraper.scrape_user_posts", return_value=[post2, post1]
         ):

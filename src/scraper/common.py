@@ -1,5 +1,6 @@
 """Common scraping and HTML/JSON extraction utilities."""
 
+import asyncio
 import contextlib
 import inspect
 import re
@@ -205,29 +206,38 @@ async def open_page(
     Raises:
         RateLimitError: (or rate_limit_error subclass) on HTTP 429 responses.
     """
-    async with await browser_inst.new_context() as context:
-        page = await context.new_page()
-        try:
-            nav_res = await safe_run(
-                page.goto(url, wait_until="domcontentloaded", timeout=30000)
-            )
-            if nav_res is None:
-                yield None
-            elif getattr(nav_res, "status", None) == 429:
-                raise rate_limit_error(f"HTTP 429 Too Many Requests for {url}")
-            else:
-                yield page
-                # Persist storage state only after a successful scrape
-                save_fn = getattr(browser_inst, "save_storage_state", None)
-                if save_fn is not None:
-                    try:
-                        res = save_fn(context)
-                        if inspect.isawaitable(res):
-                            await res
-                    except (async_api.Error, OSError) as e:
-                        print(
-                            "[Scraper Notice] Failed to save storage state: "
-                            f"{e}"
-                        )
-        finally:
-            await safe_run(page.close())
+    page_lock = getattr(browser_inst, "page_lock", None)
+    lock_cm: contextlib.AbstractAsyncContextManager[object] = (
+        page_lock
+        if isinstance(page_lock, asyncio.Lock)
+        else contextlib.nullcontext()
+    )
+    async with lock_cm:
+        async with await browser_inst.new_context() as context:
+            page = await context.new_page()
+            try:
+                nav_res = await safe_run(
+                    page.goto(url, wait_until="domcontentloaded", timeout=30000)
+                )
+                if nav_res is None:
+                    yield None
+                elif getattr(nav_res, "status", None) == 429:
+                    raise rate_limit_error(
+                        f"HTTP 429 Too Many Requests for {url}"
+                    )
+                else:
+                    yield page
+                    # Persist storage state only after a successful scrape
+                    save_fn = getattr(browser_inst, "save_storage_state", None)
+                    if save_fn is not None:
+                        try:
+                            res = save_fn(context)
+                            if inspect.isawaitable(res):
+                                await res
+                        except (async_api.Error, OSError) as e:
+                            print(
+                                "[Scraper Notice] Failed to save storage "
+                                f"state: {e}"
+                            )
+            finally:
+                await safe_run(page.close())

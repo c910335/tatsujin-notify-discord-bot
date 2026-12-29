@@ -53,12 +53,14 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
         self.mock_bot = mock.MagicMock()
         self.mock_bot.browser = mock.MagicMock()
         self.mock_bot.wait_until_ready = mock.AsyncMock()
-        self.monitor_cog = monitor.Monitor(self.mock_bot, data_store=self.db)
-        self.monitor_cog.monitor_loop.cancel()
+        with mock.patch("discord.ext.tasks.Loop.start"):
+            self.monitor_cog = monitor.Monitor(
+                self.mock_bot, data_store=self.db
+            )
 
     async def asyncTearDown(self) -> None:
-        """Cancels monitor loop after test."""
-        self.monitor_cog.monitor_loop.cancel()
+        """Cancels monitor loops after test."""
+        await self.monitor_cog.cog_unload()
 
     async def test_monitor_youtube_offline_then_goes_live(self) -> None:
         """Verifies offline YouTube target seeds empty cache then alerts."""
@@ -202,10 +204,7 @@ class TestMonitorYouTube(unittest.IsolatedAsyncioTestCase):
             with mock.patch.object(
                 self.monitor_cog, "report_error"
             ) as mock_report:
-                with mock.patch.object(
-                    self.monitor_cog, "before_monitor", return_value=None
-                ):
-                    await self.monitor_cog.monitor_loop.coro(self.monitor_cog)
+                await self.monitor_cog.youtube_loop.coro(self.monitor_cog)
         self.assertIn(
             "Error scraping YouTube @pekora",
             mock_report.call_args[0][0],

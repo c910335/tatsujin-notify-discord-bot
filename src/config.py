@@ -54,9 +54,15 @@ DISCORD_TOKEN = os.getenv("TNDB_DISCORD_TOKEN", "YOUR_DISCORD_TOKEN_HERE")
 # Discord channel ID to report bot errors to (admin channel)
 ADMIN_CHANNEL_ID = _get_int_env("TNDB_ADMIN_CHANNEL_ID", 0, min_value=0)
 
-# How often to check for updates (in seconds)
-HEARTBEAT_DELAY_SECONDS = _get_int_env(
-    "TNDB_HEARTBEAT_DELAY_SECONDS", 300, min_value=1
+# How often each platform loop checks for updates (in seconds)
+THREADS_HEARTBEAT_DELAY_SECONDS = _get_int_env(
+    "TNDB_THREADS_HEARTBEAT_DELAY_SECONDS", 300, min_value=1
+)
+INSTAGRAM_HEARTBEAT_DELAY_SECONDS = _get_int_env(
+    "TNDB_INSTAGRAM_HEARTBEAT_DELAY_SECONDS", 1200, min_value=1
+)
+YOUTUBE_HEARTBEAT_DELAY_SECONDS = _get_int_env(
+    "TNDB_YOUTUBE_HEARTBEAT_DELAY_SECONDS", 120, min_value=1
 )
 
 # Maximum random jitter to add/subtract from heartbeat interval (in seconds)
@@ -72,11 +78,6 @@ CHECK_DELAY_SECONDS = _get_float_env(
 # Maximum random jitter to add to check delay (in seconds)
 CHECK_JITTER_SECONDS = _get_float_env(
     "TNDB_CHECK_JITTER_SECONDS", 2.5, min_value=0.0
-)
-
-# Minimum check interval for Instagram profiles (in seconds)
-INSTAGRAM_CHECK_INTERVAL_SECONDS = _get_int_env(
-    "TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS", 1200, min_value=1
 )
 
 # Base cooldown duration for exponential backoff on rate limits (in seconds)

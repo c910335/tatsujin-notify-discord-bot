@@ -13,16 +13,18 @@ import data
 import scraper
 import utils
 
+YOUTUBE_CHECK_DELAY_SECONDS = 2.0
+
 
 class Monitor(commands.Cog):
-    """Cog managing background polling loops and admin error reporting."""
+    """Cog managing per-platform background polling loops and error alerts."""
 
     def __init__(
         self,
         bot: commands.Bot,
         data_store: data.DataStore | None = None,
     ) -> None:
-        """Initializes the monitor cog and starts the polling task.
+        """Initializes the monitor cog and starts per-platform polling tasks.
 
         Args:
             bot: The commands.Bot instance.
@@ -38,58 +40,122 @@ class Monitor(commands.Cog):
         self.current_threads_cooldown: float = float(
             config.RATE_LIMIT_COOLDOWN_SECONDS
         )
-        self.last_checked_times: dict[tuple[str, str], float] = {}
-        self.monitor_loop.start()
+        self.threads_loop.start()
+        self.instagram_loop.start()
+        self.youtube_loop.start()
 
     async def cog_unload(self) -> None:
-        """Stops the heartbeat loop task when the cog is unloaded."""
-        self.monitor_loop.cancel()
+        """Stops all platform polling tasks when the cog is unloaded."""
+        self.threads_loop.cancel()
+        self.instagram_loop.cancel()
+        self.youtube_loop.cancel()
+
+    def _get_cooldown_remaining(self, platform: str | data.Platform) -> float:
+        """Returns remaining rate-limit cooldown seconds for a platform.
+
+        Args:
+            platform: Social platform string or enum.
+
+        Returns:
+            Remaining cooldown seconds (> 0.0 if active, else 0.0).
+        """
+        if platform == data.Platform.INSTAGRAM:
+            until = self.instagram_cooldown_until
+        elif platform == data.Platform.THREADS:
+            until = self.threads_cooldown_until
+        else:
+            return 0.0
+        return max(0.0, until - time.monotonic())
+
+    def _get_platform_rest_seconds(
+        self, platform: str | data.Platform
+    ) -> float:
+        """Computes jittered rest duration after a platform cycle completes.
+
+        Args:
+            platform: Social platform string or enum.
+
+        Returns:
+            Rest duration in seconds (at least 10.0).
+        """
+        if platform == data.Platform.YOUTUBE:
+            base = float(config.YOUTUBE_HEARTBEAT_DELAY_SECONDS)
+            max_jitter = min(config.HEARTBEAT_JITTER_SECONDS, base / 4.0)
+        elif platform == data.Platform.INSTAGRAM:
+            base = float(config.INSTAGRAM_HEARTBEAT_DELAY_SECONDS)
+            max_jitter = config.HEARTBEAT_JITTER_SECONDS
+        else:
+            base = float(config.THREADS_HEARTBEAT_DELAY_SECONDS)
+            max_jitter = config.HEARTBEAT_JITTER_SECONDS
+        jitter = (
+            random.uniform(-max_jitter, max_jitter) if max_jitter > 0 else 0.0
+        )
+        return max(10.0, base + jitter)
+
+    async def _run_platform_cycle(self, platform: data.Platform) -> None:
+        """Runs one polling cycle for a single platform and sleeps afterward.
+
+        Args:
+            platform: The target social platform to poll.
+        """
+        cooldown_rem = self._get_cooldown_remaining(platform)
+        if cooldown_rem > 0:
+            await asyncio.sleep(cooldown_rem)
+            return
+
+        plat_name = utils.format_platform_name(platform)
+        targets = [
+            username
+            for plat, username in sorted(self.db.get_unique_targets())
+            if plat == platform
+        ]
+        if targets:
+            print(f"[{plat_name}] Heartbeat check started.")
+            for username in targets:
+                if self._get_cooldown_remaining(platform) > 0:
+                    break
+                try:
+                    await self._check_profile(username, platform=platform)
+                except Exception:  # pylint: disable=broad-except
+                    error_trace = traceback.format_exc()
+                    print(
+                        f"Error checking updates for @{username}:\n"
+                        f"{error_trace}"
+                    )
+                    err_label = (
+                        f"Error scraping @{username}:\n"
+                        if platform == data.Platform.THREADS
+                        else f"Error scraping {plat_name} @{username}:\n"
+                    )
+                    await self.report_error(
+                        f"{err_label}```\n{error_trace[:1800]}\n```"
+                    )
+            print(f"[{plat_name}] Heartbeat check done.")
+
+        rest_seconds = self._get_platform_rest_seconds(platform)
+        cooldown_rem = self._get_cooldown_remaining(platform)
+        await asyncio.sleep(max(rest_seconds, cooldown_rem))
 
     @tasks.loop(seconds=0)
-    async def monitor_loop(self) -> None:
-        """Background monitoring task to poll public Profiles for updates."""
-        print("Heartbeat check started.")
-        targets = self.db.get_unique_targets()
-        active_ig_keys = {
-            (username, data.Platform.INSTAGRAM)
-            for platform, username in targets
-            if platform == data.Platform.INSTAGRAM
-        }
-        for stale_key in list(self.last_checked_times):
-            if stale_key not in active_ig_keys:
-                del self.last_checked_times[stale_key]
+    async def threads_loop(self) -> None:
+        """Background polling loop for Threads subscriptions."""
+        await self._run_platform_cycle(data.Platform.THREADS)
 
-        for platform, username in sorted(targets):
-            try:
-                await self._check_profile(username, platform=platform)
-            except Exception:  # pylint: disable=broad-except
-                error_trace = traceback.format_exc()
-                print(f"Error checking updates for @{username}:\n{error_trace}")
-                plat_name = utils.format_platform_name(platform)
-                err_label = (
-                    f"Error scraping @{username}:\n"
-                    if platform == data.Platform.THREADS
-                    else f"Error scraping {plat_name} @{username}:\n"
-                )
-                await self.report_error(
-                    f"{err_label}```\n{error_trace[:1800]}\n```"
-                )
+    @tasks.loop(seconds=0)
+    async def instagram_loop(self) -> None:
+        """Background polling loop for Instagram subscriptions."""
+        await self._run_platform_cycle(data.Platform.INSTAGRAM)
 
-        print("Heartbeat check done.")
-        jitter = (
-            random.uniform(
-                -config.HEARTBEAT_JITTER_SECONDS,
-                config.HEARTBEAT_JITTER_SECONDS,
-            )
-            if config.HEARTBEAT_JITTER_SECONDS > 0
-            else 0.0
-        )
-        rest_seconds = max(10.0, config.HEARTBEAT_DELAY_SECONDS + jitter)
-        await asyncio.sleep(rest_seconds)
+    @tasks.loop(seconds=0)
+    async def youtube_loop(self) -> None:
+        """Background polling loop for YouTube subscriptions."""
+        await self._run_platform_cycle(data.Platform.YOUTUBE)
 
-    @monitor_loop.before_loop
+    @threads_loop.before_loop
+    @instagram_loop.before_loop
+    @youtube_loop.before_loop
     async def before_monitor(self) -> None:
-        """Awaits ready state before launching the check loop."""
+        """Awaits ready state before launching each platform polling loop."""
         await self.bot.wait_until_ready()
 
     async def _sleep_with_jitter(self) -> None:
@@ -104,39 +170,20 @@ class Monitor(commands.Cog):
     def _should_skip_instagram(self, username: str) -> bool:
         """Determines if an Instagram profile check should be skipped.
 
-        Checks both the rate-limit cooldown and check interval timers using
-        a monotonic clock.
-
         Args:
             username: The Instagram username to check.
 
         Returns:
-            True if the check should be skipped, False otherwise.
+            True if Instagram is currently in rate-limit cooldown.
         """
-        now = time.monotonic()
-        if now < self.instagram_cooldown_until:
-            remaining = self.instagram_cooldown_until - now
+        remaining = self._get_cooldown_remaining(data.Platform.INSTAGRAM)
+        if remaining > 0:
             rem_str = utils.format_duration(remaining)
             print(
                 f"[Instagram Anti-Bot] Skipping @{username} "
                 f"(rate-limit cooldown, {rem_str} remaining)."
             )
             return True
-
-        key = (username, data.Platform.INSTAGRAM)
-        last_checked = self.last_checked_times.get(key)
-        if last_checked is not None:
-            elapsed = now - last_checked
-            if elapsed < config.INSTAGRAM_CHECK_INTERVAL_SECONDS:
-                remaining = config.INSTAGRAM_CHECK_INTERVAL_SECONDS - elapsed
-                rem_str = utils.format_duration(remaining)
-                print(
-                    f"[Instagram Interval] Skipping @{username} "
-                    f"({rem_str} remaining before next check)."
-                )
-                return True
-
-        self.last_checked_times[key] = now
         return False
 
     async def _handle_instagram_rate_limit(
@@ -175,9 +222,8 @@ class Monitor(commands.Cog):
         Returns:
             True if Threads is currently in rate-limit cooldown.
         """
-        now = time.monotonic()
-        if now < self.threads_cooldown_until:
-            remaining = self.threads_cooldown_until - now
+        remaining = self._get_cooldown_remaining(data.Platform.THREADS)
+        if remaining > 0:
             rem_str = utils.format_duration(remaining)
             print(
                 f"[Threads Anti-Bot] Skipping @{username} "
@@ -389,7 +435,7 @@ class Monitor(commands.Cog):
             await self._process_youtube_event(
                 username, event_type, streams[event_type], display_name
             )
-        await self._sleep_with_jitter()
+        await asyncio.sleep(YOUTUBE_CHECK_DELAY_SECONDS)
 
     def _should_skip_profile(
         self, username: str, platform: str | data.Platform

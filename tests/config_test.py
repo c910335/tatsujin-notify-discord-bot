@@ -31,9 +31,11 @@ class ConfigTest(unittest.TestCase):
             """Mocks the load_dotenv call to set test variables."""
             os.environ["TNDB_DISCORD_TOKEN"] = "dotenv_token"
             os.environ["TNDB_ADMIN_CHANNEL_ID"] = "987654"
+            os.environ["TNDB_THREADS_HEARTBEAT_DELAY_SECONDS"] = "400"
+            os.environ["TNDB_INSTAGRAM_HEARTBEAT_DELAY_SECONDS"] = "900"
+            os.environ["TNDB_YOUTUBE_HEARTBEAT_DELAY_SECONDS"] = "60"
             os.environ["TNDB_HEARTBEAT_JITTER_SECONDS"] = "45.5"
             os.environ["TNDB_CHECK_JITTER_SECONDS"] = "4.0"
-            os.environ["TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS"] = "900"
             os.environ["TNDB_RATE_LIMIT_COOLDOWN_SECONDS"] = "600"
             os.environ["TNDB_RATE_LIMIT_MAX_COOLDOWN_SECONDS"] = "86400"
             return True
@@ -50,9 +52,11 @@ class ConfigTest(unittest.TestCase):
 
                 self.assertEqual(config.DISCORD_TOKEN, "dotenv_token")
                 self.assertEqual(config.ADMIN_CHANNEL_ID, 987654)
+                self.assertEqual(config.THREADS_HEARTBEAT_DELAY_SECONDS, 400)
+                self.assertEqual(config.INSTAGRAM_HEARTBEAT_DELAY_SECONDS, 900)
+                self.assertEqual(config.YOUTUBE_HEARTBEAT_DELAY_SECONDS, 60)
                 self.assertEqual(config.HEARTBEAT_JITTER_SECONDS, 45.5)
                 self.assertEqual(config.CHECK_JITTER_SECONDS, 4.0)
-                self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 900)
                 self.assertEqual(config.RATE_LIMIT_COOLDOWN_SECONDS, 600)
                 self.assertEqual(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS, 86400)
 
@@ -60,7 +64,9 @@ class ConfigTest(unittest.TestCase):
         """Verifies default values when environment variables are not set."""
         with mock.patch.dict(os.environ, {}, clear=True):
             importlib.reload(config)
-            self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 1200)
+            self.assertEqual(config.THREADS_HEARTBEAT_DELAY_SECONDS, 300)
+            self.assertEqual(config.INSTAGRAM_HEARTBEAT_DELAY_SECONDS, 1200)
+            self.assertEqual(config.YOUTUBE_HEARTBEAT_DELAY_SECONDS, 120)
             self.assertEqual(config.RATE_LIMIT_COOLDOWN_SECONDS, 900)
             self.assertEqual(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS, 43200)
 
@@ -68,22 +74,24 @@ class ConfigTest(unittest.TestCase):
         """Verifies blank values fall back and unsafe values are clamped."""
         env = {
             "TNDB_ADMIN_CHANNEL_ID": "   ",
-            "TNDB_HEARTBEAT_DELAY_SECONDS": "0",
+            "TNDB_THREADS_HEARTBEAT_DELAY_SECONDS": "0",
+            "TNDB_INSTAGRAM_HEARTBEAT_DELAY_SECONDS": "0",
+            "TNDB_YOUTUBE_HEARTBEAT_DELAY_SECONDS": "0",
             "TNDB_HEARTBEAT_JITTER_SECONDS": "-5.0",
             "TNDB_CHECK_DELAY_SECONDS": "-1",
             "TNDB_CHECK_JITTER_SECONDS": "",
-            "TNDB_INSTAGRAM_CHECK_INTERVAL_SECONDS": "0",
             "TNDB_RATE_LIMIT_COOLDOWN_SECONDS": "0",
             "TNDB_RATE_LIMIT_MAX_COOLDOWN_SECONDS": "-10",
         }
         with mock.patch.dict(os.environ, env, clear=True):
             importlib.reload(config)
             self.assertEqual(config.ADMIN_CHANNEL_ID, 0)
-            self.assertEqual(config.HEARTBEAT_DELAY_SECONDS, 1)
+            self.assertEqual(config.THREADS_HEARTBEAT_DELAY_SECONDS, 1)
+            self.assertEqual(config.INSTAGRAM_HEARTBEAT_DELAY_SECONDS, 1)
+            self.assertEqual(config.YOUTUBE_HEARTBEAT_DELAY_SECONDS, 1)
             self.assertEqual(config.HEARTBEAT_JITTER_SECONDS, 0.0)
             self.assertEqual(config.CHECK_DELAY_SECONDS, 0.0)
             self.assertEqual(config.CHECK_JITTER_SECONDS, 2.5)
-            self.assertEqual(config.INSTAGRAM_CHECK_INTERVAL_SECONDS, 1)
             self.assertEqual(config.RATE_LIMIT_COOLDOWN_SECONDS, 1)
             self.assertEqual(config.RATE_LIMIT_MAX_COOLDOWN_SECONDS, 1)
 

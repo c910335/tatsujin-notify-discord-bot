@@ -2,6 +2,7 @@
 
 # pylint: disable=protected-access
 
+import asyncio
 import json
 import os
 import tempfile
@@ -11,6 +12,7 @@ from unittest import mock
 from playwright import async_api
 
 import browser
+import scraper
 
 
 class BrowserTest(unittest.IsolatedAsyncioTestCase):
@@ -304,6 +306,51 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
             res2 = await mgr.new_page(mock_context_raw)
             self.assertEqual(res2, mock_page)
             mock_stealth.assert_called_once_with(mock_context_raw, mock_page)
+
+    async def test_open_page_serializes_and_releases_page_lock(self) -> None:
+        """Verifies open_page serializes via page_lock and releases on error."""
+        mgr = browser.Browser(storage_state_path=self.state_path)
+        events: list[str] = []
+        entered_first = asyncio.Event()
+        release_first = asyncio.Event()
+
+        mock_page = mock.MagicMock()
+        mock_page.goto = mock.AsyncMock(return_value=mock.MagicMock(status=200))
+        mock_page.close = mock.AsyncMock()
+        mock_ctx = mock.MagicMock()
+        mock_ctx.__aenter__ = mock.AsyncMock(return_value=mock_ctx)
+        mock_ctx.__aexit__ = mock.AsyncMock(return_value=None)
+        mock_ctx.new_page = mock.AsyncMock(return_value=mock_page)
+        mock_ctx.storage_state = mock.AsyncMock(return_value={})
+        mgr.new_context = mock.AsyncMock(return_value=mock_ctx)
+
+        async def _use_page(label: str, hold: bool = False) -> None:
+            async with scraper.open_page(mgr, f"https://example.com/{label}"):
+                events.append(f"enter:{label}")
+                if hold:
+                    entered_first.set()
+                    await release_first.wait()
+                events.append(f"exit:{label}")
+
+        t1 = asyncio.create_task(_use_page("loop", hold=True))
+        await entered_first.wait()
+        t2 = asyncio.create_task(_use_page("slash_cmd"))
+        await asyncio.sleep(0)
+        self.assertTrue(mgr.page_lock.locked())
+        self.assertNotIn("enter:slash_cmd", events)
+        release_first.set()
+        await asyncio.gather(t1, t2)
+        self.assertFalse(mgr.page_lock.locked())
+        self.assertLess(
+            events.index("exit:loop"), events.index("enter:slash_cmd")
+        )
+
+        # HTTP 429 error still releases page_lock cleanly
+        mock_page.goto = mock.AsyncMock(return_value=mock.MagicMock(status=429))
+        with self.assertRaises(scraper.RateLimitError):
+            async with scraper.open_page(mgr, "https://example.com/429"):
+                self.fail("Expected RateLimitError")
+        self.assertFalse(mgr.page_lock.locked())
 
 
 if __name__ == "__main__":
