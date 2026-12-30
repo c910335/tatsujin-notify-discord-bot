@@ -17,21 +17,6 @@ class ThreadsRateLimitError(common.RateLimitError):
     platform_name: str = "Threads"
 
 
-def _is_threads_login_redirect(page_url: Any) -> bool:
-    """Checks whether a Threads page URL redirected to a login wall.
-
-    Args:
-        page_url: The current Playwright page URL string.
-
-    Returns:
-        True if the URL path points to a Threads login route.
-    """
-    if not isinstance(page_url, str) or not page_url:
-        return False
-    path = parse.urlparse(page_url).path.rstrip("/").lower()
-    return path in {"/login", "/accounts/login"}
-
-
 def _handle_threads_login_redirect(page_url: Any, source_url: str) -> bool:
     """Handles a Threads login redirect, raising only on rate-limit walls.
 
@@ -50,7 +35,7 @@ def _handle_threads_login_redirect(page_url: Any, source_url: str) -> bool:
     Raises:
         ThreadsRateLimitError: If the login redirect carries `is_from_rle`.
     """
-    if not _is_threads_login_redirect(page_url):
+    if not common.is_login_route(page_url):
         return False
     query_params = parse.parse_qs(
         parse.urlparse(page_url).query, keep_blank_values=True
@@ -85,15 +70,15 @@ def _parse_post(post_data: dict[str, Any]) -> data.PostDict | None:
 
     post_id_str = str(post_id)
     code_str = str(code)
-    user = post_data.get("user") or {}
-    username = (user.get("username") if isinstance(user, dict) else None) or ""
-    display_name = (
-        user.get("full_name") if isinstance(user, dict) else None
-    ) or username
-    timestamp = post_data.get("taken_at") or 0
+    raw_user = post_data.get("user")
+    user = raw_user if isinstance(raw_user, dict) else {}
+    username = common.as_str(user.get("username"))
+    display_name = common.as_str(user.get("full_name")) or username
+    timestamp = common.parse_unix_timestamp(post_data.get("taken_at"))
 
-    caption = post_data.get("caption") or {}
-    text = (caption.get("text") if isinstance(caption, dict) else None) or ""
+    raw_caption = post_data.get("caption")
+    caption = raw_caption if isinstance(raw_caption, dict) else {}
+    text = common.as_str(caption.get("text"))
 
     media_urls = common.extract_media(post_data)
 
@@ -215,6 +200,8 @@ async def _scrape_threads_page_and_extract_posts(
     Raises:
         ThreadsRateLimitError: If Threads returns HTTP 429 or a rate-limit
             login redirect (is_from_rle).
+        async_api.Error: If browser launch, context, or page creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     async with common.open_page(
         browser_inst, url, rate_limit_error=ThreadsRateLimitError
@@ -249,6 +236,8 @@ async def scrape_threads_user_posts(
     Raises:
         ThreadsRateLimitError: If Threads returns HTTP 429 or redirects to a
             login wall.
+        async_api.Error: If browser launch, context, or page creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     url = f"https://www.threads.com/@{username}"
     posts = await _scrape_threads_page_and_extract_posts(browser_inst, url)
@@ -277,6 +266,8 @@ async def scrape_threads_post_by_id(
     Raises:
         ThreadsRateLimitError: If Threads returns HTTP 429 or redirects to a
             login wall.
+        async_api.Error: If browser launch, context, or page creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     url = f"https://www.threads.com/post/{post_id}"
     posts = await _scrape_threads_page_and_extract_posts(browser_inst, url)

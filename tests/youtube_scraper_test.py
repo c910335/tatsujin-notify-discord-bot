@@ -255,6 +255,9 @@ class TestYouTubeScraperParsing(unittest.TestCase):
             youtube._pick_best_thumbnail_url(None, "vid123"),
             "https://i.ytimg.com/vi/vid123/hqdefault.jpg",
         )
+        self.assertEqual(
+            youtube._extract_handle_from_profile_url("http://[bad/@user"), ""
+        )
 
     def test_extract_live_streams_lockup_and_filtering(self) -> None:
         """Verifies live streams extract cleanly and upcoming/VODs skip."""

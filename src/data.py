@@ -1,5 +1,6 @@
 """Data persistence management for subscriptions and seen post cache."""
 
+import contextlib
 import enum
 import json
 import os
@@ -98,9 +99,10 @@ def atomic_write_json(filepath: str, payload: Any) -> None:
             tf.flush()
             os.fsync(tf.fileno())
         os.replace(temp_path, filepath)
-    except Exception:
-        if temp_path and os.path.exists(temp_path):
-            os.remove(temp_path)
+    except BaseException:
+        if temp_path:
+            with contextlib.suppress(OSError):
+                os.remove(temp_path)
         raise
 
 
@@ -439,6 +441,8 @@ class DataStore:
             username: Normalized lowercase username.
             platforms: List of platform strings to inspect.
         """
+        seen_dirty = False
+        names_dirty = False
         for plat in platforms:
             event_types = (
                 [EventType.LIVE.value, EventType.SCHEDULED.value]
@@ -458,7 +462,7 @@ class DataStore:
                     )
                     if seen_key in self.seen_posts:
                         del self.seen_posts[seen_key]
-                        self.save_seen_posts()
+                        seen_dirty = True
 
             has_plat_sub = any(
                 s["username"] == username and s["platform"] == plat
@@ -468,7 +472,11 @@ class DataStore:
                 name_key = self._get_cache_key(username, plat)
                 if name_key in self.display_names:
                     del self.display_names[name_key]
-                    self.save_display_names()
+                    names_dirty = True
+        if seen_dirty:
+            self.save_seen_posts()
+        if names_dirty:
+            self.save_display_names()
 
     def remove_subscription(
         self,
@@ -743,13 +751,17 @@ class DataStore:
             return self.display_names.get(key, username)
 
 
-_db = DataStore()
+_db_instance: list[DataStore] = []
+_db_lock = threading.Lock()
 
 
 def get_data_store() -> DataStore:
-    """Returns the global DataStore singleton instance.
+    """Returns the global DataStore singleton instance (lazily created).
 
     Returns:
         The thread-safe DataStore singleton instance.
     """
-    return _db
+    with _db_lock:
+        if not _db_instance:
+            _db_instance.append(DataStore())
+        return _db_instance[0]

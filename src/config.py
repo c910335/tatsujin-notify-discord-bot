@@ -1,5 +1,6 @@
 """Configuration settings for Tatsujin's Notify Discord Bot."""
 
+import math
 import os
 import sys
 
@@ -20,6 +21,9 @@ def _get_int_env(name: str, default: int, min_value: int | None = None) -> int:
 
     Returns:
         Parsed and clamped integer value.
+
+    Raises:
+        ValueError: If the environment value is not a valid integer.
     """
     raw = os.getenv(name, "").strip()
     value = int(raw) if raw else default
@@ -40,9 +44,14 @@ def _get_float_env(
 
     Returns:
         Parsed and clamped float value.
+
+    Raises:
+        ValueError: If the environment value is non-numeric or non-finite.
     """
     raw = os.getenv(name, "").strip()
     value = float(raw) if raw else default
+    if not math.isfinite(value):
+        raise ValueError(f"{name} must be finite")
     if min_value is not None:
         return max(min_value, value)
     return value

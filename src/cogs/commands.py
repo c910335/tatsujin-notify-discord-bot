@@ -218,6 +218,13 @@ async def _fetch_test_user_post(
 
     Returns:
         PostDict if found, None otherwise.
+
+    Raises:
+        scraper.RateLimitError: If Threads or Instagram rate-limits the fetch.
+        scraper.YouTubeScrapeError: If YouTube scraping fails.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     actual_platform = target_sub.get("platform", data.Platform.THREADS)
     if actual_platform == data.Platform.YOUTUBE:
@@ -493,7 +500,7 @@ class Commands(commands.Cog):
             return
 
         detected_platform, clean_username = utils.parse_target_input(
-            username, default_platform=platform
+            username, default_platform=platform, target_kind="profile"
         )
         platform = detected_platform or data.Platform.THREADS.value
         if not utils.is_valid_username(clean_username, platform):
@@ -611,7 +618,7 @@ class Commands(commands.Cog):
             event_type: Optional YouTube event type filter.
         """
         detected_platform, clean_username = utils.parse_target_input(
-            username, default_platform=platform
+            username, default_platform=platform, target_kind="profile"
         )
         clean_username = clean_username.lower()
         if not utils.is_valid_username(clean_username, detected_platform):
@@ -732,7 +739,7 @@ class Commands(commands.Cog):
             event_type: Optional YouTube event type filter.
         """
         detected_platform, clean_username = utils.parse_target_input(
-            username, default_platform=platform
+            username, default_platform=platform, target_kind="profile"
         )
         clean_username = clean_username.lower()
         if not utils.is_valid_username(clean_username, detected_platform):
@@ -762,6 +769,7 @@ class Commands(commands.Cog):
             await interaction.followup.send(
                 f"No subscription for @{clean_username} in this channel.",
                 ephemeral=silent,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
             return
 
@@ -781,15 +789,19 @@ class Commands(commands.Cog):
                 await interaction.followup.send(
                     empty_msg,
                     ephemeral=silent,
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
 
             display_name = post.get("display_name") or self.db.get_display_name(
                 clean_username, platform=actual_platform
             )
-            self.db.update_display_name(
-                clean_username, display_name, platform=actual_platform
-            )
+            if self.db.get_subscriptions_for_user(
+                clean_username, platform=actual_platform
+            ):
+                self.db.update_display_name(
+                    clean_username, display_name, platform=actual_platform
+                )
 
             await _send_post_notification(
                 interaction, target_sub, post, display_name, silent
@@ -800,6 +812,7 @@ class Commands(commands.Cog):
                 f"{exc.platform_name} is currently rate-limiting access. "
                 "Please try again later.",
                 ephemeral=silent,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:  # pylint: disable=broad-except
             await _send_error_feedback(
@@ -881,7 +894,7 @@ class Commands(commands.Cog):
             return
 
         detected_platform, post_id = utils.parse_target_input(
-            post_id, default_platform=platform
+            post_id, default_platform=platform, target_kind="post"
         )
         platform = detected_platform or data.Platform.THREADS.value
         if not utils.is_valid_post_id(post_id):
@@ -910,6 +923,7 @@ class Commands(commands.Cog):
                 await interaction.followup.send(
                     f"No post found with ID/code: {post_id}",
                     ephemeral=silent,
+                    allowed_mentions=discord.AllowedMentions.none(),
                 )
                 return
 
@@ -947,6 +961,7 @@ class Commands(commands.Cog):
                 f"Failed to fetch post {post_id}: {exc.platform_name} "
                 "is currently rate-limiting access. Please try again later.",
                 ephemeral=silent,
+                allowed_mentions=discord.AllowedMentions.none(),
             )
         except Exception:  # pylint: disable=broad-except
             await _send_error_feedback(

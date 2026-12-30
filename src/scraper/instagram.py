@@ -2,6 +2,7 @@
 
 import json
 from typing import Any
+from urllib import parse
 
 import browser
 import data
@@ -14,6 +15,18 @@ class InstagramRateLimitError(common.RateLimitError):
     platform_name: str = "Instagram"
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    """Returns value if it is a dict, otherwise an empty dict.
+
+    Args:
+        value: Arbitrary JSON value.
+
+    Returns:
+        The dictionary itself or an empty dict.
+    """
+    return value if isinstance(value, dict) else {}
+
+
 def _decode_instagram_timestamp(pk: int | str | None) -> int:
     """Decodes Unix timestamp in seconds from an Instagram Snowflake media PK.
 
@@ -23,13 +36,53 @@ def _decode_instagram_timestamp(pk: int | str | None) -> int:
     Returns:
         The Unix epoch timestamp in seconds, or 0 if invalid.
     """
-    if not pk:
+    if not pk or isinstance(pk, bool):
         return 0
     pk_str = str(pk)
-    if pk_str.isdigit():
+    if pk_str.isascii() and pk_str.isdigit():
         ms = (int(pk_str) >> 23) + 1314220021000
-        return int(ms / 1000)
+        return ms // 1000
     return 0
+
+
+def _is_instagram_login_redirect(page_url: Any) -> bool:
+    """Checks whether an Instagram URL redirected to a login or rate-limit wall.
+
+    Args:
+        page_url: Current Playwright page URL string.
+
+    Returns:
+        True if the URL points to /accounts/login or carries an is_from_rle
+        query parameter.
+    """
+    if not isinstance(page_url, str) or not page_url:
+        return False
+    parsed = parse.urlparse(page_url)
+    if parsed.path.rstrip("/").lower() == "/accounts/login":
+        return True
+    query_params = parse.parse_qs(parsed.query, keep_blank_values=True)
+    return any(k.lower() == "is_from_rle" for k in query_params)
+
+
+def _check_instagram_rate_limit(page_url: Any, content: str = "") -> None:
+    """Raises InstagramRateLimitError if URL or HTML indicates a rate limit.
+
+    Args:
+        page_url: Current Playwright page URL.
+        content: Optional rendered HTML content.
+
+    Raises:
+        InstagramRateLimitError: If redirected to login or require_login text
+            is detected.
+    """
+    if _is_instagram_login_redirect(page_url):
+        raise InstagramRateLimitError(
+            f"Instagram redirected to login wall / rate limit: {page_url}"
+        )
+    if "require_login" in content and "Please wait a few minutes" in content:
+        raise InstagramRateLimitError(
+            "Instagram API returned require_login rate limit message"
+        )
 
 
 def _extract_profile_info_from_scripts(
@@ -57,8 +110,8 @@ def _extract_profile_info_from_scripts(
             )
             for user_obj in user_matches:
                 if isinstance(user_obj, dict):
-                    fn = user_obj.get("full_name")
-                    un = user_obj.get("username")
+                    fn = common.as_str(user_obj.get("full_name"))
+                    un = common.as_str(user_obj.get("username"))
                     if fn and not profile_display_name:
                         profile_display_name = fn
                     if un and not resolved_username:
@@ -87,35 +140,35 @@ def _parse_instagram_timeline_node(
         A normalized PostDict instance, or None if essential fields are missing.
     """
     pk = node.get("pk")
-    code = node.get("code")
+    code = common.as_str(node.get("code"))
     if not pk or not code:
         return None
-    node_user = node.get("user") or {}
+    node_user = _as_dict(node.get("user"))
     user_pk = node_user.get("pk") or user_obj.get("pk")
-    post_id = f"{pk}_{user_pk}" if user_pk else str(pk)
     username = (
-        node_user.get("username")
-        or user_obj.get("username")
+        common.as_str(node_user.get("username"))
+        or common.as_str(user_obj.get("username"))
         or resolved_username
         or ""
     )
-    display_name = profile_display_name or user_obj.get("full_name") or username
-    caption = node.get("caption") or {}
-    text = caption.get("text") or ""
-    timestamp = _decode_instagram_timestamp(pk)
-    media_urls = []
-    if node.get("display_uri"):
-        media_urls.append(node["display_uri"])
-
+    display_uri = node.get("display_uri")
     return {
-        "id": post_id,
+        "id": f"{pk}_{user_pk}" if user_pk else str(pk),
         "code": code,
         "url": f"https://www.instagram.com/p/{code}/",
         "username": username,
-        "display_name": display_name,
-        "text": text,
-        "timestamp": timestamp,
-        "media_urls": media_urls,
+        "display_name": (
+            profile_display_name
+            or common.as_str(user_obj.get("full_name"))
+            or username
+        ),
+        "text": common.as_str(_as_dict(node.get("caption")).get("text")),
+        "timestamp": _decode_instagram_timestamp(pk),
+        "media_urls": (
+            [display_uri]
+            if isinstance(display_uri, str) and display_uri
+            else []
+        ),
     }
 
 
@@ -148,10 +201,14 @@ def extract_instagram_posts_from_html(
             ):
                 if not isinstance(user_obj, dict):
                     continue
-                timeline = (
-                    user_obj.get("polaris_ordered_timeline_connection") or {}
+                raw_timeline = user_obj.get(
+                    "polaris_ordered_timeline_connection"
                 )
-                for edge in timeline.get("edges") or []:
+                timeline = (
+                    raw_timeline if isinstance(raw_timeline, dict) else {}
+                )
+                edges = timeline.get("edges")
+                for edge in edges if isinstance(edges, list) else []:
                     if not isinstance(edge, dict):
                         continue
                     node = edge.get("node")
@@ -162,7 +219,7 @@ def extract_instagram_posts_from_html(
                     )
                     if post and post["id"] not in unique_posts:
                         unique_posts[post["id"]] = post
-        except (json.JSONDecodeError, KeyError, TypeError):
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
             pass
 
     return sorted(
@@ -245,31 +302,27 @@ def _build_instagram_single_post(
         A normalized PostDict instance.
     """
     pk = best.get("pk")
-    code = best.get("code") or target_code
-    user = best.get("user") or {}
-    username = user.get("username") or ""
-    display_name = user.get("full_name") or username
-    caption = best.get("caption") or {}
-    text = caption.get("text") or ""
-    timestamp = best.get("taken_at")
+    code = common.as_str(best.get("code")) or target_code
+    user = _as_dict(best.get("user"))
+    username = common.as_str(user.get("username"))
+    timestamp = common.parse_unix_timestamp(best.get("taken_at"))
     if not timestamp and pk:
         timestamp = _decode_instagram_timestamp(pk)
 
     media_urls = common.extract_media(best)
-    if not media_urls and best.get("display_uri"):
-        media_urls = [best["display_uri"]]
+    display_uri = best.get("display_uri")
+    if not media_urls and isinstance(display_uri, str) and display_uri:
+        media_urls = [display_uri]
 
     user_pk = user.get("pk")
-    post_id = f"{pk}_{user_pk}" if pk and user_pk else str(pk or code)
-
     return {
-        "id": post_id,
+        "id": f"{pk}_{user_pk}" if pk and user_pk else str(pk or code),
         "code": code,
         "url": f"https://www.instagram.com/p/{code}/",
         "username": username,
-        "display_name": display_name,
-        "text": text,
-        "timestamp": timestamp or 0,
+        "display_name": common.as_str(user.get("full_name")) or username,
+        "text": common.as_str(_as_dict(best.get("caption")).get("text")),
+        "timestamp": timestamp,
         "media_urls": media_urls,
     }
 
@@ -297,7 +350,7 @@ def extract_instagram_single_post_from_html(
             candidates.extend(
                 _find_instagram_post_candidates(data_dict, target_code)
             )
-        except (json.JSONDecodeError, KeyError, TypeError):
+        except (json.JSONDecodeError, KeyError, TypeError, AttributeError):
             pass
 
     if not candidates:
@@ -322,6 +375,9 @@ async def _scrape_instagram_page_and_extract_posts(
 
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     async with common.open_page(
         browser_inst, url, rate_limit_error=InstagramRateLimitError
@@ -329,21 +385,11 @@ async def _scrape_instagram_page_and_extract_posts(
         if page is None:
             return []
 
-        if "is_from_rle" in page.url or "/accounts/login/" in page.url:
-            raise InstagramRateLimitError(
-                f"Instagram redirected to login wall / rate limit: {page.url}"
-            )
+        _check_instagram_rate_limit(page.url)
 
         await common.dismiss_login_modal(page)
         content = await common.safe_run(page.content()) or ""
-
-        if (
-            "require_login" in content
-            and "Please wait a few minutes" in content
-        ):
-            raise InstagramRateLimitError(
-                "Instagram API returned require_login rate limit message"
-            )
+        _check_instagram_rate_limit(page.url, content)
 
         posts = extract_instagram_posts_from_html(
             content, target_username=target_username
@@ -353,6 +399,7 @@ async def _scrape_instagram_page_and_extract_posts(
             await common.safe_run(page.evaluate("window.scrollBy(0, 500)"))
             await common.safe_run(page.wait_for_timeout(1000))
             content = await common.safe_run(page.content()) or ""
+            _check_instagram_rate_limit(page.url, content)
             posts = extract_instagram_posts_from_html(
                 content, target_username=target_username
             )
@@ -375,6 +422,9 @@ async def _scrape_instagram_post_page(
 
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     async with common.open_page(
         browser_inst, url, rate_limit_error=InstagramRateLimitError
@@ -382,20 +432,11 @@ async def _scrape_instagram_post_page(
         if page is None:
             return None
 
-        if "is_from_rle" in page.url or "/accounts/login/" in page.url:
-            raise InstagramRateLimitError(
-                f"Instagram redirected to login wall / rate limit: {page.url}"
-            )
+        _check_instagram_rate_limit(page.url)
 
         await common.dismiss_login_modal(page)
         content = await common.safe_run(page.content()) or ""
-        if (
-            "require_login" in content
-            and "Please wait a few minutes" in content
-        ):
-            raise InstagramRateLimitError(
-                "Instagram API returned require_login rate limit message"
-            )
+        _check_instagram_rate_limit(page.url, content)
         return extract_instagram_single_post_from_html(content, target_code)
 
 
@@ -414,6 +455,9 @@ async def scrape_instagram_user_posts(
 
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     url = f"https://www.instagram.com/{username}/"
     posts = await _scrape_instagram_page_and_extract_posts(
@@ -441,6 +485,9 @@ async def scrape_instagram_post_by_id(
 
     Raises:
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     url = f"https://www.instagram.com/p/{post_id}/"
     return await _scrape_instagram_post_page(

@@ -655,6 +655,93 @@ class UtilsTest(unittest.IsolatedAsyncioTestCase):
             "hololive 預定  開台！https://youtu.be/4t4AQ15yj1M",
         )
 
+    def test_traversal_usernames_uppercase_schemes_and_target_kind(
+        self,
+    ) -> None:
+        """Verifies dot-only rejection, scheme casing, and URL kind filter."""
+        for bad_user in (".", "..", "..."):
+            for plat in (None, "threads", "instagram", "youtube"):
+                self.assertFalse(utils.is_valid_username(bad_user, plat))
+
+        self.assertEqual(
+            utils.parse_target_input("HTTPS://www.instagram.com/nasa/"),
+            ("instagram", "nasa"),
+        )
+        self.assertEqual(
+            utils.parse_target_input("Https://youtu.be/4t4AQ15yj1M"),
+            ("youtube", "4t4AQ15yj1M"),
+        )
+
+        # Profile-only mode rejects post/video URLs
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.instagram.com/p/DdEo7DPG8x2/",
+                target_kind="profile",
+            ),
+            ("instagram", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://youtu.be/4t4AQ15yj1M", target_kind="profile"
+            ),
+            ("youtube", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.threads.com/@c910335/post/DH_eOgcSUww",
+                target_kind="profile",
+            ),
+            ("threads", ""),
+        )
+
+        # Post-only mode rejects profile URLs and accepts post/video URLs
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.youtube.com/@LofiGirl", target_kind="post"
+            ),
+            ("youtube", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.threads.com/@c910335", target_kind="post"
+            ),
+            ("threads", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.instagram.com/p/DdEo7DPG8x2/", target_kind="post"
+            ),
+            ("instagram", "DdEo7DPG8x2"),
+        )
+        # User-prefixed Instagram post/reel URLs vs profile /reels/ tab
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.instagram.com/nasa/p/DdEo7DPG8x2/",
+                target_kind="post",
+            ),
+            ("instagram", "DdEo7DPG8x2"),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.instagram.com/nasa/reel/DcMXl1IPNtB/",
+                target_kind="post",
+            ),
+            ("instagram", "DcMXl1IPNtB"),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.instagram.com/nasa/p/DdEo7DPG8x2/",
+                target_kind="profile",
+            ),
+            ("instagram", ""),
+        )
+        self.assertEqual(
+            utils.parse_target_input(
+                "https://www.instagram.com/nasa/reels/", target_kind="profile"
+            ),
+            ("instagram", "nasa"),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

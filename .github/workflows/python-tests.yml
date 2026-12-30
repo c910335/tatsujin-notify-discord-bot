@@ -52,4 +52,4 @@ jobs:
       env:
         PYTHONPATH: src
       run: |
-        pylint --ignore=config.py src/ tests/
+        pylint --enable=useless-suppression src/ tests/

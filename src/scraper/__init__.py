@@ -65,6 +65,9 @@ async def scrape_user_posts(
         ThreadsRateLimitError: If Threads returns HTTP 429 or login wall.
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
         YouTubeScrapeError: If YouTube HTTP fetching or parsing fails.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     normalized = str(platform).strip().lower()
     if normalized == data.Platform.YOUTUBE:
@@ -95,6 +98,9 @@ async def scrape_post_by_id(
         ThreadsRateLimitError: If Threads returns HTTP 429 or login wall.
         InstagramRateLimitError: If Instagram redirects to login / rate limits.
         YouTubeScrapeError: If YouTube HTTP fetching fails.
+        playwright.async_api.Error: If browser launch, context, or page
+            creation fails.
+        OSError: If browser process startup fails at the OS level.
     """
     normalized = str(platform).strip().lower()
     if normalized == data.Platform.YOUTUBE:

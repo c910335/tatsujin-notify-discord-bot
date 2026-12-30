@@ -92,19 +92,21 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
     async def test_close_stops_playwright_when_browser_close_fails(
         self,
     ) -> None:
-        """Verifies close() stops Playwright even if browser.close() raises."""
+        """Verifies close() stops Playwright without masking original error."""
         mock_browser = mock.MagicMock()
         mock_browser.close = mock.AsyncMock(
             side_effect=async_api.Error("close failed")
         )
         mock_playwright = mock.MagicMock()
-        mock_playwright.stop = mock.AsyncMock()
+        mock_playwright.stop = mock.AsyncMock(
+            side_effect=OSError("stop also failed")
+        )
 
         mgr = browser.Browser(storage_state_path=self.state_path)
         mgr._raw_browser = mock_browser
         mgr._playwright = mock_playwright
 
-        with self.assertRaises(async_api.Error):
+        with self.assertRaisesRegex(async_api.Error, "close failed"):
             await mgr.close()
 
         mock_playwright.stop.assert_called_once()
@@ -174,22 +176,29 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(call_kwargs.get("storage_state"), self.state_path)
 
     async def test_new_context_with_invalid_storage_state(self) -> None:
-        """Verifies storage state is ignored when JSON file is invalid."""
+        """Verifies malformed or non-object storage state JSON is ignored."""
         mock_browser = mock.MagicMock()
         mock_browser.is_connected.return_value = True
         mock_context = mock.MagicMock()
         mock_context.add_init_script = mock.AsyncMock()
         mock_browser.new_context = mock.AsyncMock(return_value=mock_context)
 
-        with open(self.state_path, "w", encoding="utf-8") as tmp:
-            tmp.write("invalid json content")
-
         mgr = browser.Browser(storage_state_path=self.state_path)
         mgr._raw_browser = mock_browser
 
-        await mgr.new_context()
-        call_kwargs = mock_browser.new_context.call_args[1]
-        self.assertNotIn("storage_state", call_kwargs)
+        for bad_payload in (
+            "invalid json content",
+            "null",
+            "[]",
+            '{"cookies": "not_a_list"}',
+            '{"origins": 123}',
+        ):
+            mock_browser.new_context.reset_mock()
+            with open(self.state_path, "w", encoding="utf-8") as tmp:
+                tmp.write(bad_payload)
+            await mgr.new_context()
+            call_kwargs = mock_browser.new_context.call_args[1]
+            self.assertNotIn("storage_state", call_kwargs)
 
     async def test_save_storage_state(self) -> None:
         """Verifies save_storage_state writes atomically and handles errors."""
@@ -345,12 +354,118 @@ class BrowserTest(unittest.IsolatedAsyncioTestCase):
             events.index("exit:loop"), events.index("enter:slash_cmd")
         )
 
-        # HTTP 429 error still releases page_lock cleanly
+        # HTTP 429 error is not masked if page.close() raises OSError AND
+        # context.__aexit__ raises async_api.Error (context still closes!)
         mock_page.goto = mock.AsyncMock(return_value=mock.MagicMock(status=429))
+        mock_page.close = mock.AsyncMock(side_effect=OSError("Pipe broken"))
+        mock_ctx.__aexit__ = mock.AsyncMock(
+            side_effect=async_api.Error("Target closed")
+        )
         with self.assertRaises(scraper.RateLimitError):
             async with scraper.open_page(mgr, "https://example.com/429"):
                 self.fail("Expected RateLimitError")
+        mock_ctx.__aexit__.assert_awaited_once()
         self.assertFalse(mgr.page_lock.locked())
+
+        # new_page failure skips page.close() and still exits context cleanly
+        mock_ctx.__aexit__ = mock.AsyncMock(return_value=None)
+        mock_ctx.new_page = mock.AsyncMock(
+            side_effect=async_api.Error("new_page failed")
+        )
+        mock_page.close.reset_mock()
+        with self.assertRaises(async_api.Error):
+            async with scraper.open_page(mgr, "https://example.com/fail"):
+                self.fail("Expected async_api.Error")
+        mock_page.close.assert_not_called()
+        mock_ctx.__aexit__.assert_awaited_once()
+        self.assertFalse(mgr.page_lock.locked())
+
+    async def test_start_cancel_recovery_and_init_script_cleanup(self) -> None:
+        """Verifies cancel cleanup, dead-browser recovery, and ctx close."""
+        # 1. CancelledError during chromium.launch() stops Playwright
+        mock_pw = mock.MagicMock()
+        mock_pw.chromium.launch = mock.AsyncMock(
+            side_effect=asyncio.CancelledError()
+        )
+        mock_pw.stop = mock.AsyncMock()
+        pw_ctx = mock.MagicMock(start=mock.AsyncMock(return_value=mock_pw))
+
+        mgr = browser.Browser(storage_state_path=self.state_path)
+        with mock.patch(
+            "browser.async_api.async_playwright", return_value=pw_ctx
+        ):
+            with self.assertRaises(asyncio.CancelledError):
+                await mgr.start()
+        mock_pw.stop.assert_awaited_once()
+
+        # 2. Dead-browser recovery suppresses close()/stop() errors and restarts
+        dead_browser = mock.MagicMock()
+        dead_browser.is_connected.return_value = False
+        dead_browser.close = mock.AsyncMock(
+            side_effect=async_api.Error("Target closed")
+        )
+        dead_pw = mock.MagicMock()
+        dead_pw.stop = mock.AsyncMock(side_effect=OSError("Pipe broken"))
+        mgr._raw_browser = dead_browser
+        mgr._playwright = dead_pw
+
+        fresh_browser = mock.MagicMock()
+        fresh_browser.is_connected.return_value = True
+        fresh_browser.close = mock.AsyncMock()
+        fresh_pw = mock.MagicMock()
+        fresh_pw.chromium.launch = mock.AsyncMock(return_value=fresh_browser)
+        fresh_pw.stop = mock.AsyncMock()
+        pw_ctx2 = mock.MagicMock(start=mock.AsyncMock(return_value=fresh_pw))
+        with mock.patch(
+            "browser.async_api.async_playwright", return_value=pw_ctx2
+        ):
+            await mgr.start()
+        self.assertIs(mgr._raw_browser, fresh_browser)
+
+        # 3. Failing add_init_script closes newly created context
+        bad_ctx = mock.MagicMock()
+        bad_ctx.add_init_script = mock.AsyncMock(
+            side_effect=async_api.Error("init script failed")
+        )
+        bad_ctx.close = mock.AsyncMock()
+        fresh_browser.new_context = mock.AsyncMock(return_value=bad_ctx)
+        with self.assertRaises(async_api.Error):
+            await mgr.new_context()
+        bad_ctx.close.assert_awaited_once()
+
+    async def test_new_context_concurrent_close_recovery(self) -> None:
+        """Verifies new_context recovers cleanly if close() races storage IO."""
+        mgr = browser.Browser(storage_state_path=self.state_path)
+        initial_browser = mock.MagicMock()
+        initial_browser.is_connected.return_value = True
+        initial_browser.close = mock.AsyncMock()
+        mgr._raw_browser = initial_browser
+
+        ok_ctx = mock.MagicMock(add_init_script=mock.AsyncMock())
+        restarted_browser = mock.MagicMock()
+        restarted_browser.is_connected.return_value = True
+        restarted_browser.new_context = mock.AsyncMock(return_value=ok_ctx)
+        restarted_pw = mock.MagicMock(
+            chromium=mock.MagicMock(
+                launch=mock.AsyncMock(return_value=restarted_browser)
+            ),
+            stop=mock.AsyncMock(),
+        )
+        pw_ctx = mock.MagicMock(start=mock.AsyncMock(return_value=restarted_pw))
+        orig_to_thread = asyncio.to_thread
+
+        async def _close_during_check(fn: object, *args: object) -> bool:
+            await mgr.close()
+            return await orig_to_thread(fn, *args)
+
+        with (
+            mock.patch(
+                "browser.async_api.async_playwright", return_value=pw_ctx
+            ),
+            mock.patch("asyncio.to_thread", side_effect=_close_during_check),
+        ):
+            ctx = await mgr.new_context()
+        self.assertIs(ctx, ok_ctx)
 
 
 if __name__ == "__main__":

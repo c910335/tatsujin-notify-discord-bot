@@ -37,32 +37,42 @@ class NotifyBotTest(unittest.IsolatedAsyncioTestCase):
         bot_instance.tree.sync.assert_called_once()
 
     async def test_close(self) -> None:
-        """Verifies close() shuts down client and stops browser."""
+        """Verifies close() shuts down client before stopping browser."""
         bot_instance = bot.NotifyBot()
+        order: list[str] = []
+
+        async def _record_super() -> None:
+            order.append("super")
+
+        async def _record_browser(*, suppress_errors: bool = False) -> None:
+            self.assertFalse(suppress_errors)
+            order.append("browser")
+
         with mock.patch(
-            "browser.Browser.close", new_callable=mock.AsyncMock
+            "browser.Browser.close", side_effect=_record_browser
         ) as mock_close:
             with mock.patch(
-                "discord.ext.commands.Bot.close", new_callable=mock.AsyncMock
+                "discord.ext.commands.Bot.close", side_effect=_record_super
             ) as mock_super_close:
                 await bot_instance.close()
                 mock_close.assert_called_once()
                 mock_super_close.assert_called_once()
+        self.assertEqual(order, ["super", "browser"])
 
-    async def test_close_still_calls_super_on_browser_error(self) -> None:
-        """Verifies super().close() runs even if browser.close() fails."""
+    async def test_close_still_closes_browser_on_super_error(self) -> None:
+        """Verifies browser.close() suppresses errors on super().close() err."""
         bot_instance = bot.NotifyBot()
         with mock.patch(
-            "browser.Browser.close",
+            "discord.ext.commands.Bot.close",
             new_callable=mock.AsyncMock,
-            side_effect=RuntimeError("browser close error"),
+            side_effect=RuntimeError("super close error"),
         ):
             with mock.patch(
-                "discord.ext.commands.Bot.close", new_callable=mock.AsyncMock
-            ) as mock_super_close:
+                "browser.Browser.close", new_callable=mock.AsyncMock
+            ) as mock_browser_close:
                 with self.assertRaises(RuntimeError):
                     await bot_instance.close()
-                mock_super_close.assert_called_once()
+                mock_browser_close.assert_called_once_with(suppress_errors=True)
 
     async def test_on_ready(self) -> None:
         """Verifies on_ready event prints logging information."""

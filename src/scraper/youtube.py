@@ -546,9 +546,11 @@ def _extract_handle_from_profile_url(profile_url: Any) -> str:
     """
     if not isinstance(profile_url, str) or not profile_url.strip():
         return ""
-    segments = [
-        seg for seg in parse.urlparse(profile_url).path.split("/") if seg
-    ]
+    try:
+        parsed = parse.urlparse(profile_url)
+    except ValueError:
+        return ""
+    segments = [seg for seg in parsed.path.split("/") if seg]
     if segments and segments[0].startswith("@"):
         return segments[0].lstrip("@").lower()
     return ""
@@ -817,6 +819,10 @@ async def scrape_youtube_test_stream(
 
     Returns:
         Matching active/scheduled stream, latest ended VOD fallback, or None.
+
+    Raises:
+        YouTubeScrapeError: On network, timeout, HTTP, or payload parsing
+            errors.
     """
     streams = await scrape_youtube_streams(username)
     if event_type == data.EventType.SCHEDULED:

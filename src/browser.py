@@ -1,8 +1,10 @@
 """Playwright browser instance proxy/wrapper."""
 
 import asyncio
+import contextlib
 import json
 import os
+from collections.abc import Awaitable
 from typing import Any
 
 from playwright import async_api
@@ -64,22 +66,51 @@ Object.defineProperty(navigator, 'languages', {
 
 
 def _is_valid_json_file(filepath: str) -> bool:
-    """Checks whether filepath exists and contains valid JSON.
+    """Checks whether filepath exists and contains a valid storage-state object.
 
     Args:
         filepath: Path to validate.
 
     Returns:
-        True if the file exists and parses as valid JSON, False otherwise.
+        True if the file exists and parses as a JSON dict with list
+        cookies/origins (when present), False otherwise.
     """
     if not os.path.isfile(filepath):
         return False
     try:
         with open(filepath, "r", encoding="utf-8") as handle:
-            json.load(handle)
-        return True
+            parsed = json.load(handle)
     except (json.JSONDecodeError, OSError):
         return False
+    if not isinstance(parsed, dict):
+        return False
+    for key in ("cookies", "origins"):
+        if key in parsed and not isinstance(parsed[key], list):
+            return False
+    return True
+
+
+async def _teardown_resource(
+    coro: Awaitable[Any], label: str, suppress_errors: bool
+) -> None:
+    """Awaits a resource teardown coroutine, optionally suppressing errors.
+
+    Args:
+        coro: The teardown awaitable to execute.
+        label: Human-readable action label for diagnostics.
+        suppress_errors: Whether to log and suppress Playwright/OS errors.
+
+    Raises:
+        async_api.Error: If Playwright teardown fails and suppress_errors is
+            False.
+        OSError: If OS teardown fails and suppress_errors is False.
+    """
+    try:
+        await coro
+    except (async_api.Error, OSError) as e:
+        if not suppress_errors:
+            raise
+        print(f"[Browser Notice] Failed to {label}: {e}")
 
 
 class Browser:
@@ -113,49 +144,101 @@ class Browser:
             return bool(self._raw_browser.is_connected())
         return True
 
-    async def start(self) -> None:
-        """Starts Playwright and launches the Chromium browser."""
-        async with self._start_lock:
-            if self._is_browser_connected():
-                return
+    async def _close_unlocked(self, *, suppress_errors: bool = False) -> None:
+        """Closes browser and stops Playwright; caller must hold _start_lock.
 
-            if self._raw_browser is not None or self._playwright is not None:
-                await self.close()
+        Args:
+            suppress_errors: Whether to suppress Playwright/OS teardown errors.
 
-            playwright = await async_api.async_playwright().start()
-            try:
-                raw_browser = await playwright.chromium.launch(
-                    headless=True,
-                    args=[
-                        "--headless=new",
-                        "--disable-blink-features=AutomationControlled",
-                        "--disable-features=IsolateOrigins,site-per-process",
-                        "--no-sandbox",
-                        "--disable-dev-shm-usage",
-                        "--disable-infobars",
-                        "--window-size=1920,1080",
-                    ],
-                )
-            except Exception:
-                await playwright.stop()
-                raise
-
-            self._playwright = playwright
-            self._raw_browser = raw_browser
-
-    async def close(self) -> None:
-        """Closes the browser and stops Playwright."""
+        Raises:
+            async_api.Error: If Playwright teardown fails and suppress_errors
+                is False.
+            OSError: If OS teardown fails and suppress_errors is False.
+        """
         raw_browser = self._raw_browser
         playwright = self._playwright
         self._raw_browser = None
         self._playwright = None
 
+        first_error: BaseException | None = None
         try:
             if raw_browser is not None:
-                await raw_browser.close()
+                await _teardown_resource(
+                    raw_browser.close(), "close browser", suppress_errors
+                )
+        except BaseException as exc:
+            first_error = exc
+            raise
         finally:
             if playwright is not None:
+                await _teardown_resource(
+                    playwright.stop(),
+                    "stop Playwright",
+                    suppress_errors or first_error is not None,
+                )
+
+    async def _ensure_browser_unlocked(self) -> async_api.Browser:
+        """Ensures Chromium is started and connected; caller holds _start_lock.
+
+        Returns:
+            The active underlying Playwright Browser instance.
+
+        Raises:
+            async_api.Error: If starting Playwright or launching Chromium fails.
+            OSError: If browser process startup fails at the OS level.
+        """
+        if self._is_browser_connected() and self._raw_browser is not None:
+            return self._raw_browser
+
+        if self._raw_browser is not None or self._playwright is not None:
+            await self._close_unlocked(suppress_errors=True)
+
+        playwright = await async_api.async_playwright().start()
+        try:
+            raw_browser = await playwright.chromium.launch(
+                headless=True,
+                args=[
+                    "--headless=new",
+                    "--disable-blink-features=AutomationControlled",
+                    "--disable-features=IsolateOrigins,site-per-process",
+                    "--no-sandbox",
+                    "--disable-dev-shm-usage",
+                    "--disable-infobars",
+                    "--window-size=1920,1080",
+                ],
+            )
+        except BaseException:
+            with contextlib.suppress(async_api.Error, OSError):
                 await playwright.stop()
+            raise
+
+        self._playwright = playwright
+        self._raw_browser = raw_browser
+        return raw_browser
+
+    async def start(self) -> None:
+        """Starts Playwright and launches the Chromium browser.
+
+        Raises:
+            async_api.Error: If starting Playwright or launching Chromium fails.
+            OSError: If browser process startup fails at the OS level.
+        """
+        async with self._start_lock:
+            await self._ensure_browser_unlocked()
+
+    async def close(self, *, suppress_errors: bool = False) -> None:
+        """Closes the browser and stops Playwright.
+
+        Args:
+            suppress_errors: Whether to log and suppress teardown errors.
+
+        Raises:
+            async_api.Error: If Playwright teardown fails and suppress_errors
+                is False.
+            OSError: If OS teardown fails and suppress_errors is False.
+        """
+        async with self._start_lock:
+            await self._close_unlocked(suppress_errors=suppress_errors)
 
     async def save_storage_state(
         self, context: async_api.BrowserContext
@@ -203,6 +286,10 @@ class Browser:
 
         Returns:
             The configured Page instance.
+
+        Raises:
+            async_api.Error: If Playwright fails to create a new page in the
+                context.
         """
         page = await context.new_page()
         if getattr(context.new_page, "__name__", "") != "_stealth_new_page":
@@ -217,12 +304,12 @@ class Browser:
 
         Returns:
             A new BrowserContext instance with stealth and persisted state.
+
+        Raises:
+            async_api.Error: If browser launch, context creation, or stealth
+                initialization fails.
+            OSError: If browser process startup fails at the OS level.
         """
-        if not self._is_browser_connected():
-            await self.start()
-
-        assert self._raw_browser is not None
-
         options: dict[str, Any] = {
             "user_agent": (
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -250,8 +337,15 @@ class Browser:
                     options["storage_state"] = self._storage_state_path
 
         options.update(kwargs)
-        context = await self._raw_browser.new_context(**options)
-        await context.add_init_script(STEALTH_SCRIPT)
+        async with self._start_lock:
+            raw_browser = await self._ensure_browser_unlocked()
+            context = await raw_browser.new_context(**options)
+        try:
+            await context.add_init_script(STEALTH_SCRIPT)
+        except BaseException:
+            with contextlib.suppress(async_api.Error, OSError):
+                await context.close()
+            raise
 
         raw_new_page = context.new_page
 

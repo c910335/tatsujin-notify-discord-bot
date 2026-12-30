@@ -46,16 +46,15 @@ class CommandsTest(unittest.IsolatedAsyncioTestCase):
             )
         )
 
-        # Initialize clean data store
-        self.db = data.get_data_store()
-        self.db.subscriptions = []
-        self.db.seen_posts = {}
-        self.db.display_names = {}
+        # Initialize clean isolated data store
+        self.db = data.DataStore()
 
         # Mock Bot
         self.mock_bot = mock.MagicMock(spec=commands.Bot)
         self.mock_bot.browser = mock.MagicMock()
-        self.commands_cog = cog_commands.Commands(self.mock_bot)
+        self.commands_cog = cog_commands.Commands(
+            self.mock_bot, data_store=self.db
+        )
 
     async def test_subscribe_command_success(self) -> None:
         """Verifies /subscribe command registers a subscription."""

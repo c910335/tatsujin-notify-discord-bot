@@ -83,6 +83,7 @@ class RateLimitTest(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(posts, [])
             mock_page.wait_for_selector.assert_not_called()
+            mock_browser.save_storage_state.assert_not_called()
             mock_page.close.assert_awaited_once()
 
         # Rate-limit login redirect (is_from_rle) raises ThreadsRateLimitError
@@ -163,6 +164,52 @@ class RateLimitTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("429", str(ctx.exception))
         mock_browser.save_storage_state.assert_not_called()
         mock_page.close.assert_awaited_once()
+
+    async def test_instagram_login_redirect_parsing_and_post_scroll(
+        self,
+    ) -> None:
+        """Verifies IG login redirect avoids handle false-positives."""
+        # Username containing 'is_from_rle' must NOT trigger rate limit
+        mock_browser, _, _ = _make_mock_browser(
+            status=200, url="https://www.instagram.com/is_from_rle/"
+        )
+        posts = await scraper.scrape_instagram_user_posts(
+            mock_browser, "is_from_rle"
+        )
+        self.assertEqual(posts, [])
+        mock_browser.save_storage_state.assert_awaited_once()
+
+        # Empty / None page.url handled safely
+        mock_browser_empty, _, _ = _make_mock_browser(status=200, url=None)
+        self.assertEqual(
+            await scraper.scrape_instagram_user_posts(
+                mock_browser_empty, "nasa"
+            ),
+            [],
+        )
+
+        # /accounts/login without trailing slash triggers rate limit
+        for bad_url in (
+            "https://www.instagram.com/accounts/login?next=%2Fnasa%2F",
+            "https://www.instagram.com/nasa/?is_from_rle=1",
+        ):
+            mock_browser2, _, _ = _make_mock_browser(status=200, url=bad_url)
+            with self.assertRaises(scraper.InstagramRateLimitError):
+                await scraper.scrape_instagram_user_posts(mock_browser2, "nasa")
+            mock_browser2.save_storage_state.assert_not_called()
+
+        # Post-scroll client-side redirect to /accounts/login triggers error
+        mock_browser3, _, mock_page3 = _make_mock_browser(
+            status=200, url="https://www.instagram.com/nasa/"
+        )
+
+        async def _redirect_on_scroll(_js: str) -> None:
+            mock_page3.url = "https://www.instagram.com/accounts/login?next=/"
+
+        mock_page3.evaluate = mock.AsyncMock(side_effect=_redirect_on_scroll)
+        with self.assertRaises(scraper.InstagramRateLimitError):
+            await scraper.scrape_instagram_user_posts(mock_browser3, "nasa")
+        mock_browser3.save_storage_state.assert_not_called()
 
     async def test_commands_handle_threads_rate_limit_error(self) -> None:
         """Verifies /test and /post report Threads rate limits cleanly."""

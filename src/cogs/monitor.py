@@ -5,6 +5,7 @@ import random
 import time
 import traceback
 
+import aiohttp
 import discord
 from discord.ext import commands, tasks
 
@@ -277,6 +278,11 @@ class Monitor(commands.Cog):
         Returns:
             True to continue processing remaining new posts, False to abort
             (e.g., on unsubscribe or Instagram rate limit).
+
+        Raises:
+            playwright.async_api.Error: If Instagram media enrichment browser
+                context or page creation fails.
+            OSError: If browser process startup fails at the OS level.
         """
         subs = self.db.get_subscriptions_for_user(username, platform=platform)
         if not subs:
@@ -321,6 +327,10 @@ class Monitor(commands.Cog):
             event_type: YouTube event type ('live' or 'scheduled').
             items: Candidate stream PostDict entries from /streams.
             display_name: Resolved channel display name.
+
+        Raises:
+            scraper.YouTubeScrapeError: If watch-page verification fails for an
+                upcoming scheduled stream.
         """
         if not self.db.get_subscriptions_for_user(
             username, platform=data.Platform.YOUTUBE, event_type=event_type
@@ -410,6 +420,10 @@ class Monitor(commands.Cog):
 
         Args:
             username: Normalized YouTube channel handle.
+
+        Raises:
+            scraper.YouTubeScrapeError: If fetching /streams or verifying an
+                upcoming scheduled stream fails.
         """
         print(f"Checking updates for YouTube profile: @{username}")
         streams = await scraper.scrape_youtube_streams(username)
@@ -493,6 +507,12 @@ class Monitor(commands.Cog):
             username: The username profile to check.
             platform: Social platform (Platform.THREADS, Platform.INSTAGRAM,
                 or Platform.YOUTUBE).
+
+        Raises:
+            scraper.YouTubeScrapeError: If YouTube stream scraping fails.
+            playwright.async_api.Error: If browser launch, context, or page
+                creation fails.
+            OSError: If browser process startup fails at the OS level.
         """
         if platform == data.Platform.YOUTUBE:
             await self._check_youtube_profile(username)
@@ -518,9 +538,8 @@ class Monitor(commands.Cog):
             await self._sleep_with_jitter()
             return
 
-        self._reset_rate_limit_cooldown(platform)
-
         if not self.db.get_subscriptions_for_user(username, platform=platform):
+            self._reset_rate_limit_cooldown(platform)
             await self._sleep_with_jitter()
             return
 
@@ -553,6 +572,7 @@ class Monitor(commands.Cog):
                 if not should_continue:
                     return
 
+        self._reset_rate_limit_cooldown(platform)
         await self._sleep_with_jitter()
 
     async def _send_alerts(
@@ -581,7 +601,12 @@ class Monitor(commands.Cog):
             if not channel:
                 try:
                     channel = await self.bot.fetch_channel(sub["channel_id"])
-                except discord.DiscordException:
+                except (
+                    discord.DiscordException,
+                    aiohttp.ClientError,
+                    OSError,
+                ) as e:
+                    print(f"Failed to fetch channel {sub['channel_id']}: {e}")
                     continue
 
             payload = utils.format_notification(sub, post, display_name)
@@ -602,7 +627,11 @@ class Monitor(commands.Cog):
                     f"Sent notification to channel {sub['channel_id']} "
                     f"for post {post['url']}"
                 )
-            except (discord.DiscordException, OSError) as e:
+            except (
+                discord.DiscordException,
+                aiohttp.ClientError,
+                OSError,
+            ) as e:
                 print(f"Failed to send to channel {sub['channel_id']}: {e}")
 
     async def report_error(self, message: str) -> None:
@@ -621,7 +650,7 @@ class Monitor(commands.Cog):
             await channel.send(
                 bounded, allowed_mentions=discord.AllowedMentions.none()
             )
-        except (discord.DiscordException, OSError) as e:
+        except (discord.DiscordException, aiohttp.ClientError, OSError) as e:
             print(f"Failed to report error to admin channel: {e}")
 
 

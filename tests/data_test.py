@@ -211,9 +211,16 @@ class DataStoreTest(unittest.TestCase):
         self.assertEqual(usernames, {"usera", "userb"})
 
     def test_get_data_store(self) -> None:
-        """Verifies get_data_store returns the DataStore singleton instance."""
-        ds = data.get_data_store()
-        self.assertIsInstance(ds, data.DataStore)
+        """Verifies get_data_store lazily creates and caches the singleton."""
+        saved = list(data._db_instance)
+        data._db_instance.clear()
+        try:
+            ds1 = data.get_data_store()
+            ds2 = data.get_data_store()
+            self.assertIsInstance(ds1, data.DataStore)
+            self.assertIs(ds1, ds2)
+        finally:
+            data._db_instance[:] = saved
 
     def test_instagram_subscription_lifecycle(self) -> None:
         """Verifies full subscription and cache lifecycle for Instagram."""
@@ -231,6 +238,53 @@ class DataStoreTest(unittest.TestCase):
         self.assertEqual(len(subs), 1)
         self.assertEqual(subs[0]["platform"], "instagram")
         self.assertEqual(subs[0]["username"], "nasa")
+
+        # Removing a user subscribed across platforms/events batches cache saves
+        self.store.add_subscription(
+            "multi", 111, 222, "m", "", False, platform="threads"
+        )
+        self.store.add_subscription(
+            "multi",
+            111,
+            222,
+            "m",
+            "",
+            False,
+            platform="youtube",
+            event_type="live",
+        )
+        self.store.add_subscription(
+            "multi",
+            111,
+            222,
+            "m",
+            "",
+            False,
+            platform="youtube",
+            event_type="scheduled",
+        )
+        self.store.init_user_seen_posts("multi", ["t1"], platform="threads")
+        self.store.init_user_seen_posts(
+            "multi", ["y1"], platform="youtube", event_type="live"
+        )
+        self.store.init_user_seen_posts(
+            "multi", ["y2"], platform="youtube", event_type="scheduled"
+        )
+        self.store.update_display_name("multi", "MultiT", platform="threads")
+        self.store.update_display_name("multi", "MultiY", platform="youtube")
+        with (
+            mock.patch.object(
+                self.store, "save_seen_posts", wraps=self.store.save_seen_posts
+            ) as mock_save_seen,
+            mock.patch.object(
+                self.store,
+                "save_display_names",
+                wraps=self.store.save_display_names,
+            ) as mock_save_names,
+        ):
+            self.store.remove_subscription("multi", 111)
+        mock_save_seen.assert_called_once()
+        mock_save_names.assert_called_once()
 
         # Check unique targets
         targets = self.store.get_unique_targets()

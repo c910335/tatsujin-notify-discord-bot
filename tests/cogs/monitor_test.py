@@ -9,6 +9,7 @@ import time
 import unittest
 from unittest import mock
 
+import aiohttp
 import discord
 from discord.ext import commands
 
@@ -53,18 +54,17 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
             mock.patch("asyncio.sleep", new_callable=mock.AsyncMock)
         )
 
-        # Initialize clean data store
-        self.db = data.get_data_store()
-        self.db.subscriptions = []
-        self.db.seen_posts = {}
-        self.db.display_names = {}
+        # Initialize clean isolated data store
+        self.db = data.DataStore()
 
         # Mock Bot
         self.mock_bot = mock.MagicMock(spec=commands.Bot)
         self.mock_bot.browser = mock.MagicMock()
         # Prevent loop from starting upon instantiation
         with mock.patch("discord.ext.tasks.Loop.start"):
-            self.monitor_cog = monitor.Monitor(self.mock_bot)
+            self.monitor_cog = monitor.Monitor(
+                self.mock_bot, data_store=self.db
+            )
 
     async def test_monitor_check_profile_new_post(self) -> None:
         """Verifies background monitor task detects and alerts on new posts."""
@@ -209,8 +209,22 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
         self.assertIn("view", kwargs)
         self.assertIsNotNone(kwargs["view"])
 
-        # 2. Fetch channel fails
+        # 2. Fetch channel fails (DiscordException and aiohttp.ClientError)
+        self.db.add_subscription(
+            "user", 333, 222, "msg", "", False, include_media=False
+        )
         self.mock_bot.get_channel.return_value = None
+        self.mock_bot.fetch_channel = mock.AsyncMock(
+            side_effect=[
+                aiohttp.ClientError("Transient drop"),
+                mock_channel,
+            ]
+        )
+        mock_channel.send.reset_mock()
+        await self.monitor_cog._send_alerts("user", post, "User")
+        mock_channel.send.assert_called_once()
+
+        self.db.remove_subscription("user", 333)
         self.mock_bot.fetch_channel = mock.AsyncMock(
             side_effect=discord.DiscordException("Fetch Fail")
         )
@@ -520,6 +534,8 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
             "media_urls": ["https://example.com/thumb.jpg"],
         }
 
+        # Pre-elevated cooldown must NOT be reset before enrichment fails
+        self.monitor_cog.current_instagram_cooldown = 1800.0
         with mock.patch.object(self.monitor_cog, "report_error") as mock_report:
             with mock.patch(
                 "scraper.scrape_user_posts", return_value=[timeline_post]
@@ -534,6 +550,10 @@ class MonitorTest(unittest.IsolatedAsyncioTestCase):
 
             mock_report.assert_called_once()
             self.assertIn("Enrich limit", mock_report.call_args[0][0])
+            self.assertIn("30m", mock_report.call_args[0][0])
+            self.assertEqual(
+                self.monitor_cog.current_instagram_cooldown, 3600.0
+            )
             self.assertGreater(self.monitor_cog.instagram_cooldown_until, 0)
             self.assertFalse(
                 self.db.is_post_seen(

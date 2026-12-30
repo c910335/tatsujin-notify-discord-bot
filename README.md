@@ -109,7 +109,7 @@ All commands are restricted to server administrators. Target input accepts usern
   - `silent` (Boolean, Optional): If true, the test notification will be
     visible only to you (ephemeral, defaults to `False`).
   - `platform` (Choice, Optional): `threads`, `instagram`, or `youtube` (defaults to `threads`, auto-detected if a URL is given).
-- `/list`: List active subscriptions for current channel (ephemeral, tagged with platform badges such as `[Threads]`, `[Instagram]`, and `[YouTube]`).
+- `/list`: List active subscriptions for current channel (ephemeral, tagged with platform badges such as `[Threads]`, `[Instagram]`, `[YouTube · Live]`, and `[YouTube · Scheduled]`).
 
 ## Development
 
@@ -131,7 +131,7 @@ isort src/ tests/
 
 This project uses `pylint` for static code analysis. To run the linter:
 ```sh
-PYTHONPATH=src pylint src/ tests/
+PYTHONPATH=src pylint --enable=useless-suppression src/ tests/
 ```
 
 ### Testing & Coverage
@@ -145,7 +145,7 @@ PYTHONPATH=src python -m unittest discover -s tests -p "*_test.py" -t .
 To run tests with code coverage reporting:
 
 ```sh
-PYTHONPATH=src coverage run --source=src -m unittest discover -s tests -p "*_test.py" -t .
+PYTHONPATH=src coverage run --branch --source=src -m unittest discover -s tests -p "*_test.py" -t .
 coverage report -m
 ```
 

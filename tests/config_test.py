@@ -103,6 +103,13 @@ class ConfigTest(unittest.TestCase):
             self.assertEqual(config._get_int_env("TEST_INT", 1), -5)
             self.assertEqual(config._get_float_env("TEST_FLT", 1.0), -2.5)
 
+        for non_finite in ("inf", "-inf", "nan"):
+            with mock.patch.dict(
+                os.environ, {"TEST_BAD_FLT": non_finite}, clear=False
+            ):
+                with self.assertRaises(ValueError):
+                    config._get_float_env("TEST_BAD_FLT", 1.0)
+
 
 if __name__ == "__main__":
     unittest.main()

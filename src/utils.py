@@ -1,9 +1,10 @@
 """Helper utility functions for logging and message formatting."""
 
 import re
-from typing import Any
+from typing import Any, Literal
 from urllib import parse
 
+import aiohttp
 import discord
 
 import config
@@ -98,12 +99,14 @@ def is_valid_username(
     Returns:
         True if the username is safe and syntactically valid.
     """
+    if not username or not username.strip("."):
+        return False
     normalized_platform = (
         str(platform).strip().lower() if platform is not None else None
     )
     if normalized_platform in (None, data.Platform.YOUTUBE):
-        return bool(username and YOUTUBE_USERNAME_RE.fullmatch(username))
-    if not username or not USERNAME_RE.fullmatch(username):
+        return bool(YOUTUBE_USERNAME_RE.fullmatch(username))
+    if not USERNAME_RE.fullmatch(username):
         return False
     if (
         normalized_platform == data.Platform.INSTAGRAM
@@ -125,126 +128,128 @@ def is_valid_post_id(post_id: str) -> bool:
     return bool(post_id and POST_ID_RE.fullmatch(post_id))
 
 
-def _extract_from_instagram_path(path: str) -> str:
-    """Extracts a post shortcode or username from an Instagram URL path.
+def _extract_from_instagram_path(path: str) -> tuple[str, str]:
+    """Extracts (kind, identifier) from an Instagram URL path.
 
     Args:
         path: URL path component.
 
     Returns:
-        Extracted shortcode or username, or empty string if unsupported.
+        Tuple of ('post'|'profile'|'', identifier).
     """
     segments = [seg for seg in path.split("/") if seg]
     if not segments:
-        return ""
+        return "", ""
     first = segments[0].lower()
     if first in {"p", "reel", "reels"} and len(segments) >= 2:
-        return segments[1]
+        return "post", segments[1]
     if first in RESERVED_INSTAGRAM_PATHS:
-        return ""
-    return segments[0].lstrip("@")
+        return "", ""
+    if len(segments) >= 3 and segments[1].lower() in {"p", "reel", "reels"}:
+        return "post", segments[2]
+    return "profile", segments[0].lstrip("@")
 
 
-def _extract_from_threads_path(path: str) -> str:
-    """Extracts a post shortcode or username from a Threads URL path.
+def _extract_from_threads_path(path: str) -> tuple[str, str]:
+    """Extracts (kind, identifier) from a Threads URL path.
 
     Args:
         path: URL path component.
 
     Returns:
-        Extracted shortcode or username, or empty string if unsupported.
+        Tuple of ('post'|'profile'|'', identifier).
     """
     segments = [seg for seg in path.split("/") if seg]
     if not segments:
-        return ""
+        return "", ""
     if (
         len(segments) >= 3
         and segments[0].startswith("@")
         and segments[1] == "post"
     ):
-        return segments[2]
+        return "post", segments[2]
     if len(segments) >= 2 and segments[0] in {"post", "t"}:
-        return segments[1]
+        return "post", segments[1]
     if segments[0].startswith("@"):
-        return segments[0].lstrip("@")
-    return ""
+        return "profile", segments[0].lstrip("@")
+    return "", ""
 
 
-def _extract_from_youtube_path(path: str, query: str) -> str:
-    """Extracts a video ID or channel handle from a YouTube URL path/query.
+def _extract_from_youtube_path(path: str, query: str) -> tuple[str, str]:
+    """Extracts (kind, identifier) from a YouTube URL path/query.
 
     Args:
         path: URL path component.
         query: URL query string component.
 
     Returns:
-        Extracted video ID or channel handle, or empty string if unsupported.
+        Tuple of ('post'|'profile'|'', identifier).
     """
     segments = [seg for seg in path.split("/") if seg]
     if not segments:
-        return ""
+        return "", ""
     first = segments[0].lower()
     if first == "watch":
         video_ids = parse.parse_qs(query).get("v", [])
-        return video_ids[0].strip() if video_ids else ""
+        return ("post", video_ids[0].strip()) if video_ids else ("", "")
     if first in {"live", "shorts", "embed"} and len(segments) >= 2:
-        return segments[1]
+        return "post", segments[1]
     if segments[0].startswith("@"):
-        return segments[0].lstrip("@")
-    return ""
+        return "profile", segments[0].lstrip("@")
+    return "", ""
 
 
-def _extract_from_youtu_be_path(path: str) -> str:
-    """Extracts a video ID from a youtu.be short URL path.
+def _extract_from_youtu_be_path(path: str) -> tuple[str, str]:
+    """Extracts (kind, identifier) from a youtu.be short URL path.
 
     Args:
         path: URL path component.
 
     Returns:
-        Extracted video ID, or empty string if missing.
+        Tuple of ('post'|'', video ID).
     """
     segments = [seg for seg in path.split("/") if seg]
-    return segments[0] if segments else ""
+    return ("post", segments[0]) if segments else ("", "")
 
 
 def _parse_known_host_url(
     parsed: parse.ParseResult,
+    target_kind: Literal["any", "profile", "post"] = "any",
 ) -> tuple[str, str] | None:
     """Resolves a parsed URL for supported social platform hosts.
 
     Args:
         parsed: The urllib.parse.ParseResult for a candidate URL.
+        target_kind: Optional expected URL kind ('any', 'profile', or 'post').
 
     Returns:
         A (platform, identifier) tuple if the host is recognized, else None.
     """
     host = (parsed.hostname or "").lower()
     if host in INSTAGRAM_HOSTS:
-        return (
-            data.Platform.INSTAGRAM.value,
-            _extract_from_instagram_path(parsed.path),
-        )
-    if host in THREADS_HOSTS:
-        return (
-            data.Platform.THREADS.value,
-            _extract_from_threads_path(parsed.path),
-        )
-    if host in YOUTUBE_HOSTS:
-        return (
-            data.Platform.YOUTUBE.value,
-            _extract_from_youtube_path(parsed.path, parsed.query),
-        )
-    if host in YOUTU_BE_HOSTS:
-        return (
-            data.Platform.YOUTUBE.value,
-            _extract_from_youtu_be_path(parsed.path),
-        )
-    return None
+        plat = data.Platform.INSTAGRAM.value
+        kind, ident = _extract_from_instagram_path(parsed.path)
+    elif host in THREADS_HOSTS:
+        plat = data.Platform.THREADS.value
+        kind, ident = _extract_from_threads_path(parsed.path)
+    elif host in YOUTUBE_HOSTS:
+        plat = data.Platform.YOUTUBE.value
+        kind, ident = _extract_from_youtube_path(parsed.path, parsed.query)
+    elif host in YOUTU_BE_HOSTS:
+        plat = data.Platform.YOUTUBE.value
+        kind, ident = _extract_from_youtu_be_path(parsed.path)
+    else:
+        return None
+    if target_kind not in ("any", kind):
+        return plat, ""
+    return plat, ident
 
 
 def parse_target_input(
     raw_input: str,
     default_platform: str | data.Platform | None = data.Platform.THREADS,
+    *,
+    target_kind: Literal["any", "profile", "post"] = "any",
 ) -> tuple[str | None, str]:
     """Parses a raw input string (username or URL) into (platform, identifier).
 
@@ -255,6 +260,7 @@ def parse_target_input(
     Args:
         raw_input: The raw string entered by the user.
         default_platform: Default platform when input is not a recognized URL.
+        target_kind: Expected URL target kind ('any', 'profile', or 'post').
 
     Returns:
         A tuple of (platform, identifier).
@@ -268,14 +274,14 @@ def parse_target_input(
     if not cleaned:
         return fallback, ""
 
-    has_scheme = cleaned.startswith(("http://", "https://"))
+    has_scheme = cleaned.lower().startswith(("http://", "https://"))
     if has_scheme or "/" in cleaned:
         candidate = cleaned if has_scheme else f"https://{cleaned}"
         try:
             parsed = parse.urlparse(candidate)
         except ValueError:
             return fallback, ""
-        resolved = _parse_known_host_url(parsed)
+        resolved = _parse_known_host_url(parsed, target_kind=target_kind)
         if resolved is not None:
             return resolved
         if has_scheme:
@@ -349,7 +355,7 @@ async def log_interaction(
             await channel.send(
                 msg, allowed_mentions=discord.AllowedMentions.none()
             )
-        except (discord.DiscordException, OSError) as e:
+        except (discord.DiscordException, aiohttp.ClientError, OSError) as e:
             print(f"Failed to log to admin channel: {e}")
 
 
@@ -479,7 +485,14 @@ def format_notification(
 
     safe_text = discord.utils.escape_mentions(post.get("text") or "")
     preview_text = get_preview_text(safe_text)
-    raw_ts = post.get("timestamp") or 0
+    raw_ts = post.get("timestamp")
+    ts_str = (
+        f"<t:{raw_ts}:F>"
+        if isinstance(raw_ts, int)
+        and not isinstance(raw_ts, bool)
+        and raw_ts > 0
+        else ""
+    )
     replacements = {
         "{name}": discord.utils.escape_mentions(display_name),
         "{quoted_text}": _quote_text(safe_text),
@@ -488,7 +501,7 @@ def format_notification(
         "{preview_text}": preview_text,
         "{url}": url,
         "{mention}": mention_str,
-        "{time}": f"<t:{raw_ts}:F>" if raw_ts > 0 else "",
+        "{time}": ts_str,
     }
     msg = PLACEHOLDER_RE.sub(
         lambda match: replacements[match.group(0)], message_template
